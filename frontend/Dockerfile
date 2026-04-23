@@ -4,11 +4,11 @@ WORKDIR /app
 COPY package*.json ./
 RUN NODE_ENV=development npm install
 
-RUN echo "=== NODE_ENV: $NODE_ENV" && \
-    echo "=== npm version: $(npm --version)" && \
-    echo "=== node_modules exists: $(ls node_modules | wc -l) packages" && \
-    echo "=== vite in node_modules: $(ls node_modules/.bin/vite 2>&1)" && \
-    echo "=== vite dir exists: $(ls node_modules/vite 2>&1 | head -3)"
+RUN echo "=== .bin contents:" && ls node_modules/.bin/ | head -20 && \
+    echo "=== vite package.json bin field:" && \
+    cat node_modules/vite/package.json | grep -A3 '"bin"' && \
+    echo "=== vite package files:" && ls node_modules/vite/ && \
+    echo "=== npm ls vite:" && npm ls vite 2>&1
 
 COPY . .
 ARG VITE_API_BASE_URL=http://localhost:5000
