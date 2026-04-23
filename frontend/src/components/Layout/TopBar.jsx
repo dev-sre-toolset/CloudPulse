@@ -1,0 +1,115 @@
+import { RefreshCw, ChevronDown } from 'lucide-react'
+import { useQueryClient } from '@tanstack/react-query'
+import { useLocation, useNavigate } from 'react-router-dom'
+import useStore from '../../store'
+
+const ROLE_LABELS = {
+  executive: 'Executive',
+  techlead:  'Tech Lead',
+  devops:    'DevOps Engineer',
+}
+
+const ROLE_COLORS = {
+  executive: 'text-blue-400 bg-blue-500/10 border-blue-500/20',
+  techlead:  'text-amber-400 bg-amber-500/10 border-amber-500/20',
+  devops:    'text-green-400 bg-green-500/10 border-green-500/20',
+}
+
+// Map route prefix → sub-page title
+const SUBTITLES = {
+  '/executive': { base: 'Executive',  sub: 'Strategic Financial Planning' },
+  '/techlead':  { base: 'Tech Lead',  sub: 'Reliability, Security & Projects' },
+  '/devops':    { base: 'DevOps',     sub: 'Tactical Optimisation & Config' },
+  '/admin':     { base: 'Admin',      sub: 'User Management & Settings' },
+}
+const PAGE_LABELS = {
+  dashboard: 'Dashboard', savings: 'Saving Opportunities',
+  security: 'Security Vulnerabilities', optimise: 'Optimise',
+  ai: 'AI Assist',
+}
+
+function getTitle(pathname) {
+  const prefix = Object.keys(SUBTITLES).find((k) => pathname.startsWith(k))
+  if (!prefix) return { title: 'CCO', sub: '' }
+  const { base, sub } = SUBTITLES[prefix]
+  const segment = pathname.replace(prefix + '/', '')
+  const page = PAGE_LABELS[segment] || ''
+  return {
+    title: page ? `${base} — ${page}` : `${base} Dashboard`,
+    sub,
+  }
+}
+
+export default function TopBar() {
+  const qc = useQueryClient()
+  const { pathname } = useLocation()
+  const navigate     = useNavigate()
+  const { user, roles, activeRole, switchRole, appName } = useStore()
+
+  const { title, sub } = getTitle(pathname)
+
+  // Roles available for switching (exclude current)
+  const switchableRoles = (roles || []).filter((r) => r !== activeRole)
+  const isAdmin = user?.is_admin || user?.role === 'admin'
+
+  const handleSwitch = (role) => {
+    switchRole(role)
+    const map = {
+      executive: '/executive/dashboard',
+      techlead:  '/techlead/dashboard',
+      devops:    '/devops/dashboard',
+    }
+    if (map[role]) navigate(map[role])
+  }
+
+  return (
+    <header className="flex items-center justify-between px-6 py-3 bg-surface-card border-b border-surface-border shrink-0">
+      <div>
+        <h1 className="text-base font-semibold text-white">{title}</h1>
+        <p className="text-xs text-gray-500">{sub}</p>
+      </div>
+
+      <div className="flex items-center gap-3">
+        <span className="text-xs text-gray-600 hidden sm:block">{appName}</span>
+
+        {/* Role switcher — only shown when user has multiple roles */}
+        {(switchableRoles.length > 0 || isAdmin) && (
+          <div className="relative group">
+            <button className={`flex items-center gap-1.5 text-xs px-2.5 py-1.5 rounded-lg border transition-colors ${
+              ROLE_COLORS[activeRole] || 'text-gray-400 bg-surface-border border-surface-border'
+            }`}>
+              {ROLE_LABELS[activeRole] || activeRole}
+              <ChevronDown className="w-3 h-3" />
+            </button>
+            <div className="absolute right-0 top-full mt-1 w-40 bg-surface-card border border-surface-border rounded-xl shadow-xl z-50 overflow-hidden hidden group-hover:block">
+              <div className="px-3 py-2 border-b border-surface-border">
+                <p className="text-[10px] text-gray-600 uppercase tracking-wider">Switch view</p>
+              </div>
+              {/* Show all roles the user has access to */}
+              {(isAdmin ? ['executive', 'techlead', 'devops'] : (roles || [])).map((role) => (
+                <button
+                  key={role}
+                  onClick={() => handleSwitch(role)}
+                  className={`w-full text-left px-3 py-2 text-xs flex items-center justify-between transition-colors hover:bg-surface-hover ${
+                    role === activeRole ? 'text-white font-medium' : 'text-gray-400'
+                  }`}
+                >
+                  {ROLE_LABELS[role] || role}
+                  {role === activeRole && <span className="w-1.5 h-1.5 rounded-full bg-brand-light" />}
+                </button>
+              ))}
+            </div>
+          </div>
+        )}
+
+        <button
+          onClick={() => qc.invalidateQueries()}
+          className="flex items-center gap-1.5 text-xs text-gray-400 hover:text-white bg-surface-border hover:bg-surface-hover px-3 py-1.5 rounded-lg transition-colors"
+        >
+          <RefreshCw className="w-3 h-3" />
+          Refresh
+        </button>
+      </div>
+    </header>
+  )
+}

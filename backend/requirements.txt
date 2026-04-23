@@ -1,0 +1,34 @@
+# Web framework
+flask==3.0.3
+flask-cors==4.0.1
+gunicorn==22.0.0
+
+# Database
+flask-sqlalchemy==3.1.1
+psycopg[binary]==3.2.4
+alembic==1.13.2
+
+# Auth
+flask-jwt-extended==4.6.0
+
+# Task queue
+celery[redis]==5.4.0
+redis==5.0.6
+
+# HTTP
+requests==2.32.3
+
+# AI / LLM
+google-generativeai==0.7.2
+
+# Forecasting & Stats
+numpy==1.26.4
+pandas==2.2.2
+statsmodels==0.14.2
+scikit-learn==1.5.1
+
+# Serialization
+marshmallow==3.21.3
+
+# Utilities
+python-dotenv==1.0.1
