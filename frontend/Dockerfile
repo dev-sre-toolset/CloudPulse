@@ -2,7 +2,8 @@ FROM node:20-alpine AS builder
 
 WORKDIR /app
 COPY package*.json ./
-RUN NODE_ENV=development npm install && \
+RUN npm install -g npm@11.13.0 && \
+    NODE_ENV=development npm install && \
     echo "=== install complete ===" && \
     echo "=== total packages: $(ls node_modules/ | wc -l)" && \
     echo "=== .bin entries: $(ls node_modules/.bin/ 2>&1 | wc -l)" && \
