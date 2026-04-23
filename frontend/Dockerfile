@@ -2,7 +2,7 @@ FROM node:20-alpine AS builder
 
 WORKDIR /app
 COPY package*.json ./
-RUN npm install --include=dev
+RUN NODE_ENV=development npm install
 
 COPY . .
 ARG VITE_API_BASE_URL=http://localhost:5000
