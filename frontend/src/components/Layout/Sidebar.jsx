@@ -57,7 +57,7 @@ export default function Sidebar() {
     : (ROLE_NAV[role] || ROLE_NAV.devops)
 
   // Admin users always get an Admin Panel link pinned at the bottom of the nav
-  const sections = (isAdmin && activeRole)
+  const sections = (isAdmin && activeRole && activeRole !== 'admin')
     ? [...baseSections, { section: 'Admin', items: [{ to: '/admin', icon: Settings, label: 'Admin Panel' }] }]
     : baseSections
 
