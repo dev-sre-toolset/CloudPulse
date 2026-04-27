@@ -25,13 +25,18 @@ class CCOAAgent:
 
     def run(self):
         log.info("CCOA: running for client %s", self.client_id)
-        self._clear_old_recommendations()
-        self._check_idle_instances()
-        self._check_oversized_instances()
-        self._check_spot_opportunities()
-        self._check_storage_tiers()
-        db.session.commit()
-        log.info("CCOA: done")
+        try:
+            self._clear_old_recommendations()
+            self._check_idle_instances()
+            self._check_oversized_instances()
+            self._check_spot_opportunities()
+            self._check_storage_tiers()
+            db.session.commit()
+            log.info("CCOA: done")
+        except Exception as e:
+            db.session.rollback()
+            log.error("CCOA failed: %s", e)
+            raise
 
     def _clear_old_recommendations(self):
         Recommendation.query.filter_by(

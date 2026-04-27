@@ -52,6 +52,7 @@ def _log_finish(log_id, count=0, error=None):
 # ─── Compute Ingestion ───────────────────────────────────────────────────────
 @celery.task(name="app.tasks.ingest_compute")
 def ingest_compute():
+    db.session.remove()
     log_id = _log_start(CLIENT_ID, "ingest_compute")
     try:
         data = _gcp(f"/compute/v1/projects/{PROJECT}/aggregatedList/instances")
@@ -93,6 +94,7 @@ def ingest_compute():
 # ─── Billing Ingestion ───────────────────────────────────────────────────────
 @celery.task(name="app.tasks.ingest_billing")
 def ingest_billing():
+    db.session.remove()
     log_id = _log_start(CLIENT_ID, "ingest_billing")
     try:
         start_date = date.today() - timedelta(days=30)
@@ -128,6 +130,7 @@ def ingest_billing():
 
 @celery.task(name="app.tasks.ingest_billing_full")
 def ingest_billing_full(force: bool = False):
+    db.session.remove()
     """Full historical billing load. Skip if historical data (>35 days old) already exists."""
     if not force:
         historical = BillingData.query.filter(
@@ -164,6 +167,7 @@ def ingest_billing_full(force: bool = False):
 # ─── Security Ingestion ──────────────────────────────────────────────────────
 @celery.task(name="app.tasks.ingest_security")
 def ingest_security():
+    db.session.remove()
     log_id = _log_start(CLIENT_ID, "ingest_security")
     try:
         data = _gcp(f"/security/v1/projects/{PROJECT}/findings")
@@ -205,6 +209,7 @@ def ingest_all():
 # ─── CCOA Agent Task ─────────────────────────────────────────────────────────
 @celery.task(name="app.tasks.run_ccoa")
 def run_ccoa():
+    db.session.remove()
     from .agents.ccoa import CCOAAgent
     agent = CCOAAgent(CLIENT_ID)
     agent.run()
@@ -213,6 +218,7 @@ def run_ccoa():
 # ─── SCA Agent Task ──────────────────────────────────────────────────────────
 @celery.task(name="app.tasks.run_sca")
 def run_sca():
+    db.session.remove()
     from .agents.sca import SCAAgent
     agent = SCAAgent(CLIENT_ID)
     agent.run()

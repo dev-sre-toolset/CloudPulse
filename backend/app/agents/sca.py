@@ -21,10 +21,15 @@ class SCAAgent:
 
     def run(self):
         log.info("SCA: running for client %s", self.client_id)
-        self._clear_old_recommendations()
-        self._generate_security_recommendations()
-        db.session.commit()
-        log.info("SCA: done")
+        try:
+            self._clear_old_recommendations()
+            self._generate_security_recommendations()
+            db.session.commit()
+            log.info("SCA: done")
+        except Exception as e:
+            db.session.rollback()
+            log.error("SCA failed: %s", e)
+            raise
 
     def _clear_old_recommendations(self):
         Recommendation.query.filter_by(
