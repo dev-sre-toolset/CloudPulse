@@ -1,7 +1,7 @@
 import { NavLink, useNavigate } from 'react-router-dom'
 import {
-  BarChart2, Shield, Terminal, LogOut, Gamepad2, Settings,
-  TrendingDown, ShieldAlert, Zap, Bot, LayoutDashboard,
+  Zap, LogOut, Gamepad2, Settings,
+  TrendingDown, ShieldAlert, Bot, LayoutDashboard,
 } from 'lucide-react'
 import useStore from '../../store'
 import clsx from 'clsx'
@@ -33,11 +33,6 @@ const ROLE_NAV = {
   ],
   admin: [
     { section: 'Admin', items: [{ to: '/admin', icon: Settings, label: 'Admin Panel' }] },
-    { section: 'Views', items: [
-      { to: '/executive/dashboard', icon: BarChart2, label: 'Executive View' },
-      { to: '/techlead/dashboard',  icon: Shield,   label: 'Tech Lead View' },
-      { to: '/devops/dashboard',    icon: Terminal, label: 'DevOps View' },
-    ]},
   ],
 }
 

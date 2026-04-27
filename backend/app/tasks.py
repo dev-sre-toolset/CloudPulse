@@ -128,11 +128,15 @@ def ingest_billing():
 
 @celery.task(name="app.tasks.ingest_billing_full")
 def ingest_billing_full(force: bool = False):
-    """Full historical billing load. Skip if already populated unless force=True."""
-    existing = BillingData.query.filter_by(client_id=CLIENT_ID).count()
-    if existing > 1000 and not force:
-        log.info("Billing data already loaded (%d records), skipping full ingest.", existing)
-        return
+    """Full historical billing load. Skip if historical data (>35 days old) already exists."""
+    if not force:
+        historical = BillingData.query.filter(
+            BillingData.client_id == CLIENT_ID,
+            BillingData.date_day < date.today() - timedelta(days=35),
+        ).count()
+        if historical > 100:
+            log.info("Historical billing data already loaded (%d records), skipping.", historical)
+            return
 
     log_id = _log_start(CLIENT_ID, "ingest_billing_full")
     try:

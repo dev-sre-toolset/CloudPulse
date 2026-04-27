@@ -1,3 +1,4 @@
+import { useState, useRef, useEffect } from 'react'
 import { RefreshCw, ChevronDown } from 'lucide-react'
 import { useQueryClient } from '@tanstack/react-query'
 import { useLocation, useNavigate } from 'react-router-dom'
@@ -15,7 +16,6 @@ const ROLE_COLORS = {
   devops:    'text-green-400 bg-green-500/10 border-green-500/20',
 }
 
-// Map route prefix → sub-page title
 const SUBTITLES = {
   '/executive': { base: 'Executive',  sub: 'Strategic Financial Planning' },
   '/techlead':  { base: 'Tech Lead',  sub: 'Reliability, Security & Projects' },
@@ -46,13 +46,24 @@ export default function TopBar() {
   const navigate     = useNavigate()
   const { user, roles, activeRole, switchRole, appName } = useStore()
 
+  const [open, setOpen] = useState(false)
+  const ref = useRef(null)
+
+  useEffect(() => {
+    function handleClickOutside(e) {
+      if (ref.current && !ref.current.contains(e.target)) setOpen(false)
+    }
+    document.addEventListener('mousedown', handleClickOutside)
+    return () => document.removeEventListener('mousedown', handleClickOutside)
+  }, [])
+
   const { title, sub } = getTitle(pathname)
 
-  // Roles available for switching (exclude current)
   const switchableRoles = (roles || []).filter((r) => r !== activeRole)
   const isAdmin = user?.is_admin || user?.role === 'admin'
 
   const handleSwitch = (role) => {
+    setOpen(false)
     switchRole(role)
     const map = {
       executive: '/executive/dashboard',
@@ -72,33 +83,37 @@ export default function TopBar() {
       <div className="flex items-center gap-3">
         <span className="text-xs text-gray-600 hidden sm:block">{appName}</span>
 
-        {/* Role switcher — only shown when user has multiple roles */}
         {(switchableRoles.length > 0 || isAdmin) && (
-          <div className="relative group">
-            <button className={`flex items-center gap-1.5 text-xs px-2.5 py-1.5 rounded-lg border transition-colors ${
-              ROLE_COLORS[activeRole] || 'text-gray-400 bg-surface-border border-surface-border'
-            }`}>
+          <div className="relative" ref={ref}>
+            <button
+              onClick={() => setOpen((o) => !o)}
+              className={`flex items-center gap-1.5 text-xs px-2.5 py-1.5 rounded-lg border transition-colors ${
+                ROLE_COLORS[activeRole] || 'text-gray-400 bg-surface-border border-surface-border'
+              }`}
+            >
               {ROLE_LABELS[activeRole] || activeRole}
-              <ChevronDown className="w-3 h-3" />
+              <ChevronDown className={`w-3 h-3 transition-transform ${open ? 'rotate-180' : ''}`} />
             </button>
-            <div className="absolute right-0 top-full mt-1 w-40 bg-surface-card border border-surface-border rounded-xl shadow-xl z-50 overflow-hidden hidden group-hover:block">
-              <div className="px-3 py-2 border-b border-surface-border">
-                <p className="text-[10px] text-gray-600 uppercase tracking-wider">Switch view</p>
+
+            {open && (
+              <div className="absolute right-0 top-full mt-1 w-40 bg-surface-card border border-surface-border rounded-xl shadow-xl z-50 overflow-hidden">
+                <div className="px-3 py-2 border-b border-surface-border">
+                  <p className="text-[10px] text-gray-600 uppercase tracking-wider">Switch view</p>
+                </div>
+                {(isAdmin ? ['executive', 'techlead', 'devops'] : (roles || [])).map((role) => (
+                  <button
+                    key={role}
+                    onClick={() => handleSwitch(role)}
+                    className={`w-full text-left px-3 py-2 text-xs flex items-center justify-between transition-colors hover:bg-surface-hover ${
+                      role === activeRole ? 'text-white font-medium' : 'text-gray-400'
+                    }`}
+                  >
+                    {ROLE_LABELS[role] || role}
+                    {role === activeRole && <span className="w-1.5 h-1.5 rounded-full bg-brand-light" />}
+                  </button>
+                ))}
               </div>
-              {/* Show all roles the user has access to */}
-              {(isAdmin ? ['executive', 'techlead', 'devops'] : (roles || [])).map((role) => (
-                <button
-                  key={role}
-                  onClick={() => handleSwitch(role)}
-                  className={`w-full text-left px-3 py-2 text-xs flex items-center justify-between transition-colors hover:bg-surface-hover ${
-                    role === activeRole ? 'text-white font-medium' : 'text-gray-400'
-                  }`}
-                >
-                  {ROLE_LABELS[role] || role}
-                  {role === activeRole && <span className="w-1.5 h-1.5 rounded-full bg-brand-light" />}
-                </button>
-              ))}
-            </div>
+            )}
           </div>
         )}
 
