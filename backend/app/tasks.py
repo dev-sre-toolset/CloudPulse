@@ -227,6 +227,7 @@ def run_sca():
 # ─── IIAA Context Cache Refresh ──────────────────────────────────────────────
 @celery.task(name="app.tasks.refresh_context_cache")
 def refresh_context_cache():
+    db.session.remove()
     """Build Gemini context cache from current DB state and store in Redis."""
     from .agents.iiaa import IIAAAgent
     log.info("Refreshing IIAA context cache...")

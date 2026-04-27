@@ -116,7 +116,7 @@ services:
       dockerfile: Dockerfile
     container_name: cco_celery_beat
     restart: unless-stopped
-    command: celery -A celery_worker.celery beat --loglevel=info --scheduler celery.beat.PersistentScheduler
+    command: celery -A celery_worker.celery beat --loglevel=info --schedule /app/celerybeat-schedule/beat.db --scheduler celery.beat.PersistentScheduler
     env_file: .env
     environment:
       DATABASE_URL: postgresql://${POSTGRES_USER:-cco}:${POSTGRES_PASSWORD:-cco_secret}@postgres:5432/${POSTGRES_DB:-cco_db}
