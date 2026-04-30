@@ -385,14 +385,27 @@ def devops_optimise():
 
 # ── Extended Services Overview ────────────────────────────────────────────────
 def _rec_summary(resource_id):
-    """Count & savings of open recs targeting this resource."""
-    rows = Recommendation.query.filter_by(
-        client_id=CLIENT_ID, resource_id=resource_id, status="new"
-    ).all()
+    """Count & savings of open recs targeting this resource.
+
+    Surfaces the highest-savings open recommendation so the UI can render an
+    inline "Action" column (title) plus a hover tooltip (description + steps).
+    """
+    rows = (
+        Recommendation.query.filter_by(
+            client_id=CLIENT_ID, resource_id=resource_id, status="new"
+        )
+        .order_by(Recommendation.potential_savings.desc())
+        .all()
+    )
+    top = rows[0] if rows else None
     return {
         "recommendation_count": len(rows),
         "total_savings": round(sum(float(r.potential_savings or 0) for r in rows), 2),
-        "top_rec": rows[0].title if rows else None,
+        "top_rec": top.title if top else None,
+        "top_rec_description": top.description_md if top else None,
+        "top_rec_steps": (top.remediation_steps_json or []) if top else [],
+        "top_rec_subcategory": top.subcategory if top else None,
+        "top_rec_severity": top.severity if top else None,
     }
 
 
