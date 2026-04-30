@@ -47,10 +47,15 @@ class CCOAAgent:
             raise
 
     def _clear_old_recommendations(self):
+        # Use synchronize_session=False to avoid the SQLAlchemy
+        # NotImplementedError in _indexes_for_keys that can happen when
+        # evaluate-mode bulk-delete is followed by an ORM SELECT in the same
+        # transaction.
         Recommendation.query.filter_by(
             client_id=self.client_id, agent_source="CCOA", status="new"
-        ).delete()
+        ).delete(synchronize_session=False)
         db.session.flush()
+        db.session.expire_all()
 
     # ── Forecasting ────────────────────────────────────────────────────────────
     def build_forecast(self, months_ahead: int = 12):

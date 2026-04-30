@@ -7,6 +7,8 @@ and generates security recommendations per CIS benchmark findings.
 import logging
 from datetime import datetime
 
+from sqlalchemy import select
+
 from ..extensions import db
 from ..models import SecurityCheck, Recommendation, Resource
 
@@ -32,15 +34,25 @@ class SCAAgent:
             raise
 
     def _clear_old_recommendations(self):
+        # Use synchronize_session=False + expire_all to avoid the SQLAlchemy
+        # _indexes_for_keys NotImplementedError that can occur when a
+        # bulk-delete's 'evaluate' mode is followed by another ORM SELECT in
+        # the same session.
         Recommendation.query.filter_by(
             client_id=self.client_id, agent_source="SCA", status="new"
-        ).delete()
+        ).delete(synchronize_session=False)
         db.session.flush()
+        db.session.expire_all()
 
     def _generate_security_recommendations(self):
-        checks = SecurityCheck.query.filter_by(
-            client_id=self.client_id
-        ).filter(SecurityCheck.status.in_(["FAIL", "WARN"])).all()
+        # Use 2.x-style select() + scalars() to avoid legacy Query API cache
+        # collisions that can surface after a bulk-delete in the same session.
+        stmt = (
+            select(SecurityCheck)
+            .where(SecurityCheck.client_id == self.client_id)
+            .where(SecurityCheck.status.in_(["FAIL", "WARN"]))
+        )
+        checks = db.session.execute(stmt).scalars().all()
 
         grouped: dict[str, list] = {}
         for c in checks:
