@@ -381,3 +381,147 @@ def devops_optimise():
         "games": games_list,
         "regions": regions_list,
     })
+
+
+# ── Extended Services Overview ────────────────────────────────────────────────
+def _rec_summary(resource_id):
+    """Count & savings of open recs targeting this resource."""
+    rows = Recommendation.query.filter_by(
+        client_id=CLIENT_ID, resource_id=resource_id, status="new"
+    ).all()
+    return {
+        "recommendation_count": len(rows),
+        "total_savings": round(sum(float(r.potential_savings or 0) for r in rows), 2),
+        "top_rec": rows[0].title if rows else None,
+    }
+
+
+def _top_by_cost(resources, cost_key: str, n: int = 15):
+    def cost(r):
+        meta = r.raw_metadata_json or {}
+        # Many services store a monthly cost under different keys; try a few
+        for k in (cost_key, "monthlyCost", "hourlyCost"):
+            if k in meta:
+                v = meta[k]
+                if k == "hourlyCost":
+                    v = float(v) * 730
+                return float(v or 0)
+        return 0
+    return sorted(resources, key=cost, reverse=True)[:n]
+
+
+def _resource_view(r, cost_keys=("monthlyCost",)):
+    meta = r.raw_metadata_json or {}
+    row = {
+        "resource_id": r.resource_id,
+        "name": r.resource_name,
+        "region": r.region,
+        "status": r.status,
+        "tags": r.tags_json or {},
+    }
+    # surface key numeric fields
+    for k in ("monthlyCost", "hourlyCost", "tier", "memorySizeGb", "sizeGb", "storageClass",
+              "currentUsagePct", "currentCpuUtilization", "currentMemoryUtilization",
+              "nodeCount", "currentNodeCount", "pricingModel", "bytesScanned30dTb",
+              "slotCommitment", "avgSlotUtilization", "idle", "inUse", "reservedSinceDays",
+              "cacheHitRatio", "totalGb30d", "throughputGb30d", "lastAccessDays",
+              "detachedDays", "retentionDays", "publicIpEnabled", "backupRetentionDays",
+              "pointInTimeRecoveryEnabled", "peakUtilizationPct", "avgUtilizationPct",
+              "natIpAllocatePort", "healthyBackendPct", "availabilityType"):
+        if k in meta:
+            row[k] = meta[k]
+    row.update(_rec_summary(r.resource_id))
+    return row
+
+
+@devops_bp.get("/devops/services")
+def devops_services():
+    """Extended managed-services overview: databases, caches, k8s, network, storage.
+
+    Returns per-service tables (top-N by cost) plus per-category savings rollup.
+    """
+    from ..agents.ccoa import CCOAAgent
+    agent = CCOAAgent(CLIENT_ID)
+
+    def fetch(rtype):
+        return Resource.query.filter_by(client_id=CLIENT_ID, resource_type=rtype).all()
+
+    # Databases
+    sql = _top_by_cost(fetch("sql.instance"), "monthlyCost")
+    bq  = _top_by_cost(fetch("bigquery.dataset"), "monthlyCost")
+    # Caches
+    redis = _top_by_cost(fetch("redis.instance"), "monthlyCost")
+    memcached = _top_by_cost(fetch("memcache.instance"), "monthlyCost")
+    # Kubernetes
+    clusters = fetch("gke.cluster")
+    nodepools = _top_by_cost(fetch("gke.nodepool"), "monthlyCost")
+    # Network
+    lbs = fetch("network.loadbalancer")
+    ips = fetch("network.address")
+    nats = fetch("network.nat")
+    cdn = fetch("network.cdn")
+    vpns = fetch("network.vpn")
+    egress_aggs = fetch("network.egress")
+    # Storage
+    buckets = _top_by_cost(fetch("storage.bucket"), "monthlyCost")
+    orphan_disks = fetch("storage.orphan_disk")
+    snapshots = fetch("storage.snapshot_policy")
+
+    by_category = agent.savings_by_category()
+    by_subcategory = agent.savings_by_subcategory()
+
+    def sum_cost(resources, key="monthlyCost"):
+        total = 0.0
+        for r in resources:
+            m = r.raw_metadata_json or {}
+            if key in m:
+                total += float(m[key] or 0)
+            elif "hourlyCost" in m:
+                total += float(m["hourlyCost"] or 0) * 730
+        return round(total, 2)
+
+    return jsonify({
+        "databases": {
+            "sql": [_resource_view(r) for r in sql],
+            "bigquery": [_resource_view(r) for r in bq],
+            "total_monthly_cost": sum_cost(sql) + sum_cost(bq),
+        },
+        "caches": {
+            "redis": [_resource_view(r) for r in redis],
+            "memcached": [_resource_view(r) for r in memcached],
+            "total_monthly_cost": sum_cost(redis) + sum_cost(memcached),
+        },
+        "kubernetes": {
+            "clusters": [_resource_view(r) for r in clusters],
+            "nodepools": [_resource_view(r) for r in nodepools],
+            "total_monthly_cost": round(
+                sum((r.raw_metadata_json or {}).get("monthlyControlPlaneCost", 0) for r in clusters) +
+                sum_cost(nodepools), 2),
+        },
+        "network": {
+            "loadbalancers": [_resource_view(r) for r in lbs],
+            "addresses": [_resource_view(r) for r in ips],
+            "nat_gateways": [_resource_view(r) for r in nats],
+            "cdn_backends": [_resource_view(r) for r in cdn],
+            "vpn_tunnels": [_resource_view(r) for r in vpns],
+            "egress_aggregates": [
+                {**_resource_view(r),
+                 "rows": (r.raw_metadata_json or {}).get("rows", []),
+                 "totalMonthlyCost": (r.raw_metadata_json or {}).get("totalMonthlyCost", 0)}
+                for r in egress_aggs
+            ],
+            "total_monthly_cost": (
+                sum_cost(lbs) + sum_cost(nats) + sum_cost(cdn) + sum_cost(vpns) +
+                sum((r.raw_metadata_json or {}).get("totalMonthlyCost", 0) for r in egress_aggs) +
+                sum((r.raw_metadata_json or {}).get("monthlyCost", 0) for r in ips if not (r.raw_metadata_json or {}).get("inUse", True))
+            ),
+        },
+        "storage": {
+            "buckets": [_resource_view(r) for r in buckets],
+            "orphan_disks": [_resource_view(r) for r in orphan_disks],
+            "snapshot_policies": [_resource_view(r) for r in snapshots],
+            "total_monthly_cost": sum_cost(buckets) + sum_cost(orphan_disks) + sum_cost(snapshots),
+        },
+        "savings_by_category": by_category,
+        "savings_by_subcategory": by_subcategory,
+    })

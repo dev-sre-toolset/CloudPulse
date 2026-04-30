@@ -104,24 +104,27 @@ function AIMessage({ content }) {
 const SAMPLE_PROMPTS = {
   executive: [
     'What is our projected cloud spend for the next 6 months?',
-    'Show ROI if we implement all current cost recommendations.',
+    'Break down identified savings by category (managed scaling, storage, network, etc).',
     'Which game title has the highest cost per active player?',
-    'What would 50% Spot adoption save us annually?',
+    'How much can we save from cross-region egress consolidation and idle load balancers?',
+    'What would a BigQuery flat-rate commitment save us vs current on-demand spend?',
     'Summarise our top 3 security risks and their business impact.',
   ],
   techlead: [
     'List all resources with CPU < 20% that are right-size candidates.',
-    'Which CIS findings should be in this sprint vs backlog?',
+    'Which Cloud SQL instances are oversized based on CPU/memory/connections?',
     'Show GKE clusters approaching EOL and migration effort.',
-    'What N1 instances can be modernised to E2 for savings?',
+    'Which Memorystore Redis instances are over-provisioned for their workload?',
+    'Which BigQuery datasets should move from on-demand to slot reservations?',
     'Summarise the effort required to reach 90% CIS pass rate.',
   ],
   devops: [
-    'Which instances can I convert to Spot pricing safely?',
-    'Give me gcloud commands to fix the open SSH firewall rule.',
-    'How do I right-size n1-standard-16 to n1-standard-8 safely?',
-    'List storage buckets with public access and how to restrict them.',
-    'What Terraform snippet enables OS Login across all instances?',
+    'Which Cloud SQL instances have public IP enabled and how do I disable it?',
+    'Which Memorystore caches are over-provisioned? Give me the resize commands.',
+    'List idle load balancers and unused static IPs we can delete.',
+    'Which buckets should move from STANDARD to COLDLINE based on last access?',
+    'Which orphan persistent disks should I snapshot-and-delete?',
+    'Which GKE node pools are oversized and need autoscaling enabled?',
   ],
 }
 

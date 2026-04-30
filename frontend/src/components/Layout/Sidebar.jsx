@@ -2,6 +2,7 @@ import { NavLink, useNavigate } from 'react-router-dom'
 import {
   Zap, LogOut, Gamepad2, Settings,
   TrendingDown, ShieldAlert, Bot, LayoutDashboard,
+  Database, HardDrive, Network, PieChart,
 } from 'lucide-react'
 import useStore from '../../store'
 import clsx from 'clsx'
@@ -10,8 +11,9 @@ const ROLE_NAV = {
   executive: [
     { section: 'Overview',  items: [{ to: '/executive/dashboard', icon: LayoutDashboard, label: 'Dashboard' }] },
     { section: 'Strategy',  items: [
-      { to: '/executive/savings',  icon: TrendingDown, label: 'Saving Opportunities' },
-      { to: '/executive/security', icon: ShieldAlert,  label: 'Security Vulnerabilities' },
+      { to: '/executive/savings',    icon: TrendingDown, label: 'Saving Opportunities' },
+      { to: '/executive/categories', icon: PieChart,     label: 'Savings by Category' },
+      { to: '/executive/security',   icon: ShieldAlert,  label: 'Security Vulnerabilities' },
     ]},
     { section: 'AI',        items: [{ to: '/executive/ai', icon: Bot, label: 'AI Assist' }] },
   ],
@@ -28,6 +30,9 @@ const ROLE_NAV = {
     { section: 'Operations',  items: [
       { to: '/devops/security', icon: ShieldAlert, label: 'Security' },
       { to: '/devops/optimise', icon: Zap,         label: 'Optimise' },
+      { to: '/devops/services', icon: Database,    label: 'Managed Services' },
+      { to: '/devops/storage',  icon: HardDrive,   label: 'Storage' },
+      { to: '/devops/network',  icon: Network,     label: 'Network' },
     ]},
     { section: 'AI',          items: [{ to: '/devops/ai', icon: Bot, label: 'AI Assist' }] },
   ],

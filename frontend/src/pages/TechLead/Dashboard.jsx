@@ -58,6 +58,7 @@ function KanbanCard({ rec, onCreateTask }) {
 export default function TechLeadDashboard() {
   const [selectedResource, setSelectedResource] = useState(null)
   const [createTask, setCreateTask]             = useState(null)
+  const [kanbanView, setKanbanView]             = useState('severity')
 
   const { data, isLoading, error } = useQuery({
     queryKey: ['techlead'],
@@ -68,9 +69,18 @@ export default function TechLeadDashboard() {
   if (error)     return <div className="text-red-400 p-4">Error: {error.message}</div>
 
   const { reliability_score, compliance_trend_data, security_alerts,
-          kanban, gpu_heatmap, kpis } = data
+          kanban, kanban_by_category, gpu_heatmap, kpis } = data
 
   const kanbanCols = ['critical', 'high', 'medium', 'low']
+  const categoryCols = [
+    { key: 'managed_scaling',       label: 'Managed Scaling' },
+    { key: 'instance_optimization', label: 'Instance Optimise' },
+    { key: 'storage_management',    label: 'Storage Mgmt' },
+    { key: 'network_optimization',  label: 'Network' },
+    { key: 'commitment',            label: 'Commitment' },
+    { key: 'automation',            label: 'Automation' },
+    { key: 'security',              label: 'Security' },
+  ]
   const trendData  = (compliance_trend_data || []).filter((_, i) => i % 3 === 0)
 
   return (
@@ -170,28 +180,65 @@ export default function TechLeadDashboard() {
 
       {/* Kanban Board — with Create Task button */}
       <div className="bg-surface-card border border-surface-border rounded-xl p-5">
-        <h2 className="text-sm font-semibold text-white mb-4">Upgrade Project Backlog</h2>
-        <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
-          {kanbanCols.map((sev) => (
-            <div key={sev}>
-              <div className="flex items-center justify-between mb-2 px-1">
-                <span className="text-xs font-semibold uppercase tracking-wider"
-                  style={{ color: SEV_COLORS[sev] || '#9ca3af' }}>{sev}</span>
-                <span className="text-xs text-gray-600 bg-surface px-1.5 py-0.5 rounded">
-                  {(kanban?.[sev] || []).length}
-                </span>
-              </div>
-              <div className="space-y-1.5">
-                {(kanban?.[sev] || []).map((rec) => (
-                  <KanbanCard key={rec.rec_id} rec={rec} onCreateTask={setCreateTask} />
-                ))}
-                {(kanban?.[sev] || []).length === 0 && (
-                  <p className="text-xs text-gray-700 text-center py-4">None</p>
-                )}
-              </div>
-            </div>
-          ))}
+        <div className="flex items-center justify-between mb-4">
+          <h2 className="text-sm font-semibold text-white">Upgrade Project Backlog</h2>
+          <div className="flex gap-1 text-xs">
+            <button
+              onClick={() => setKanbanView('severity')}
+              className={`px-2 py-1 rounded ${kanbanView === 'severity' ? 'bg-brand/20 text-brand-light' : 'text-gray-500 hover:bg-surface-hover'}`}>
+              By severity
+            </button>
+            <button
+              onClick={() => setKanbanView('category')}
+              className={`px-2 py-1 rounded ${kanbanView === 'category' ? 'bg-brand/20 text-brand-light' : 'text-gray-500 hover:bg-surface-hover'}`}>
+              By category
+            </button>
+          </div>
         </div>
+        {kanbanView === 'severity' ? (
+          <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
+            {kanbanCols.map((sev) => (
+              <div key={sev}>
+                <div className="flex items-center justify-between mb-2 px-1">
+                  <span className="text-xs font-semibold uppercase tracking-wider"
+                    style={{ color: SEV_COLORS[sev] || '#9ca3af' }}>{sev}</span>
+                  <span className="text-xs text-gray-600 bg-surface px-1.5 py-0.5 rounded">
+                    {(kanban?.[sev] || []).length}
+                  </span>
+                </div>
+                <div className="space-y-1.5">
+                  {(kanban?.[sev] || []).map((rec) => (
+                    <KanbanCard key={rec.rec_id} rec={rec} onCreateTask={setCreateTask} />
+                  ))}
+                  {(kanban?.[sev] || []).length === 0 && (
+                    <p className="text-xs text-gray-700 text-center py-4">None</p>
+                  )}
+                </div>
+              </div>
+            ))}
+          </div>
+        ) : (
+          <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 xl:grid-cols-7 gap-3">
+            {categoryCols.map(({ key, label }) => (
+              <div key={key}>
+                <div className="flex items-center justify-between mb-2 px-1">
+                  <span className="text-xs font-semibold uppercase tracking-wider text-gray-400">{label}</span>
+                  <span className="text-xs text-gray-600 bg-surface px-1.5 py-0.5 rounded">
+                    {(kanban_by_category?.[key] || []).length}
+                  </span>
+                </div>
+                <div className="space-y-1.5">
+                  {(kanban_by_category?.[key] || []).slice(0, 8).map((rec) => (
+                    <KanbanCard key={rec.rec_id} rec={rec} onCreateTask={setCreateTask} />
+                  ))}
+                  {(kanban_by_category?.[key] || []).length === 0 && (
+                    <p className="text-xs text-gray-700 text-center py-4">None</p>
+                  )}
+                </div>
+              </div>
+            ))}
+          </div>
+        )}
       </div>
 
       {/* GPU Heatmap — clickable cards */}

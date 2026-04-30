@@ -6,7 +6,7 @@ import {
   ResponsiveContainer, BarChart, Bar, LineChart, Line, Legend, Cell,
 } from 'recharts'
 import { Server, Zap, HardDrive, CheckCircle2, ChevronDown, ChevronUp, CheckSquare, Plus } from 'lucide-react'
-import { devopsApi, recsApi, tasksApi } from '../../services/api'
+import { devopsApi, recsApi, tasksApi, servicesApi } from '../../services/api'
 import MetricCard from '../../components/common/MetricCard'
 import LoadingSpinner from '../../components/common/LoadingSpinner'
 import SeverityBadge from '../../components/common/SeverityBadge'
@@ -171,6 +171,11 @@ export default function DevOpsDashboard() {
     queryFn:  () => devopsApi.getDashboard(regionFilter ? { region: regionFilter } : {}).then((r) => r.data),
   })
 
+  const { data: svcData } = useQuery({
+    queryKey: ['devops-services-kpis'],
+    queryFn:  () => servicesApi.all().then((r) => r.data),
+  })
+
   if (isLoading) return <LoadingSpinner text="Loading DevOps data…" />
   if (error)     return <div className="text-red-400 p-4">Error: {error.message}</div>
 
@@ -213,6 +218,35 @@ export default function DevOpsDashboard() {
           action={{ label: 'View spot opportunities', onClick: () => navigate('/devops/optimise?action=spot') }}
         />
       </div>
+
+      {/* Category KPI row (Managed Services, Storage, Network) */}
+      {svcData?.savings_by_category && (
+        <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
+          {['managed_scaling', 'storage_management', 'network_optimization', 'instance_optimization'].map(cat => {
+            const row = (svcData.savings_by_category || []).find(c => c.category === cat) || { annual_savings: 0, count: 0 }
+            const labels = {
+              managed_scaling: ['Managed Services', 'scaling savings', '/devops/services'],
+              storage_management: ['Storage Mgmt', 'bucket/disk savings', '/devops/storage'],
+              network_optimization: ['Network', 'egress + LB savings', '/devops/network'],
+              instance_optimization: ['Instance Optimise', 'compute savings', '/devops/optimise'],
+            }
+            const [title, sub, to] = labels[cat]
+            const colors = { managed_scaling: 'brand', storage_management: 'info', network_optimization: 'warning', instance_optimization: 'success' }
+            const fmtM = (n) => n >= 1_000_000 ? `$${(n/1_000_000).toFixed(1)}M` : n >= 1_000 ? `$${(n/1_000).toFixed(0)}K` : `$${(+n).toFixed(0)}`
+            return (
+              <MetricCard
+                key={cat}
+                title={title}
+                icon={HardDrive}
+                value={fmtM(row.annual_savings)}
+                sub={`${row.count} opp · ${sub}`}
+                color={colors[cat]}
+                action={{ label: 'Drill in', onClick: () => navigate(to) }}
+              />
+            )
+          })}
+        </div>
+      )}
 
       {/* My Tasks quick-view */}
       <MyTasksWidget />

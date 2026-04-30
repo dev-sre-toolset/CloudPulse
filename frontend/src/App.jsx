@@ -20,9 +20,15 @@ import TechSavings    from './pages/TechLead/Savings'
 import TechSecurity   from './pages/TechLead/Security'
 
 // DevOps sub-pages
-import DevDashboard   from './pages/DevOps/Dashboard'
-import DevSecurity    from './pages/DevOps/Security'
-import DevOptimise    from './pages/DevOps/Optimise'
+import DevDashboard          from './pages/DevOps/Dashboard'
+import DevSecurity           from './pages/DevOps/Security'
+import DevOptimise           from './pages/DevOps/Optimise'
+import DevManagedServices    from './pages/DevOps/ManagedServices'
+import DevStorageManagement  from './pages/DevOps/StorageManagement'
+import DevNetworkOptimisations from './pages/DevOps/NetworkOptimisations'
+
+// Executive extra
+import ExecSavingsByCategory from './pages/Executive/SavingsByCategory'
 
 import AIAssist from './pages/AIAssist'
 
@@ -85,6 +91,7 @@ export default function App() {
             <Route path="executive" element={<Navigate to="/executive/dashboard" replace />} />
             <Route path="executive/dashboard" element={<RoleRoute allowed={['executive']}><ExecDashboard /></RoleRoute>} />
             <Route path="executive/savings"   element={<RoleRoute allowed={['executive']}><ExecSavings /></RoleRoute>} />
+            <Route path="executive/categories" element={<RoleRoute allowed={['executive']}><ExecSavingsByCategory /></RoleRoute>} />
             <Route path="executive/security"  element={<RoleRoute allowed={['executive']}><ExecSecurity /></RoleRoute>} />
             <Route path="executive/ai"        element={<RoleRoute allowed={['executive','techlead','devops']}><AIAssist /></RoleRoute>} />
 
@@ -100,6 +107,9 @@ export default function App() {
             <Route path="devops/dashboard" element={<RoleRoute allowed={['devops']}><DevDashboard /></RoleRoute>} />
             <Route path="devops/security"  element={<RoleRoute allowed={['devops']}><DevSecurity /></RoleRoute>} />
             <Route path="devops/optimise"  element={<RoleRoute allowed={['devops']}><DevOptimise /></RoleRoute>} />
+            <Route path="devops/services"  element={<RoleRoute allowed={['devops']}><DevManagedServices /></RoleRoute>} />
+            <Route path="devops/storage"   element={<RoleRoute allowed={['devops']}><DevStorageManagement /></RoleRoute>} />
+            <Route path="devops/network"   element={<RoleRoute allowed={['devops']}><DevNetworkOptimisations /></RoleRoute>} />
             <Route path="devops/ai"        element={<RoleRoute allowed={['executive','techlead','devops']}><AIAssist /></RoleRoute>} />
 
             <Route path="admin" element={<RoleRoute allowed={['admin']}><AdminPage /></RoleRoute>} />

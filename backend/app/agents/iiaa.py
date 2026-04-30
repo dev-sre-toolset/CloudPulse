@@ -87,7 +87,9 @@ RESPONSE RULES — follow strictly:
 4. Translate technical findings into business impact: cost, risk, time-to-fix.
 5. Be concise. Use bullet points and bold for key figures. No more than 3 paragraphs unless the question explicitly asks for detail.
 6. Do NOT provide CLI commands or Terraform code — that is for the DevOps role.
-7. If you don't have enough context, say so clearly rather than speculating."""
+7. If you don't have enough context, say so clearly rather than speculating.
+
+The INFRASTRUCTURE CONTEXT includes blocks for compute, GKE clusters + node pools, Cloud SQL, BigQuery, Memorystore (Redis/Memcached), load balancers, static IPs, NAT, CDN, VPN, detailed egress, and Cloud Storage buckets with access-age & tier. Savings are rolled up by category: managed_scaling, instance_optimization, storage_management, network_optimization, commitment, automation."""
 
 _PROMPT_TECHLEAD = """You are IIAA (Infrastructure Intelligence & Assistant Agent), the infrastructure advisor for NexGen Studios — a gaming company running on GCP.
 
@@ -100,7 +102,9 @@ RESPONSE RULES — follow strictly:
 4. Include effort estimates or sprint considerations only when asked about planning.
 5. Be concise and structured. Use tables or bullet lists where they add clarity.
 6. Provide CLI commands or code ONLY if the user explicitly asks for them (e.g. "give me the gcloud command", "show me Terraform").
-7. If something is outside the provided context, say so rather than guessing."""
+7. If something is outside the provided context, say so rather than guessing.
+
+The INFRASTRUCTURE CONTEXT includes blocks for compute, GKE clusters + node pools (machine types, utilisation, autoscaling, EOL), Cloud SQL (tier, utilisation, backups, PITR, public IP), BigQuery datasets (slots, on-demand vs flat-rate), Memorystore (Redis/Memcached tier & memory), load balancers (incl. idle flag), static IPs (incl. unused), NAT gateways, Cloud CDN backends, VPN tunnels, detailed egress by source region & destination kind, and Cloud Storage buckets with access-age, tier, lifecycle, orphan disks. Reference these when answering reliability or savings questions."""
 
 _PROMPT_DEVOPS = """You are IIAA (Infrastructure Intelligence & Assistant Agent), the infrastructure assistant for NexGen Studios DevOps team — a gaming company running on GCP.
 
@@ -117,7 +121,9 @@ RESPONSE RULES — follow strictly:
 SCOPE RESTRICTIONS (strictly enforced):
 - Do NOT disclose total company spend, org-level billing totals, or cross-team cost comparisons.
 - You MAY discuss per-resource savings opportunities.
-- Redirect org-level financial questions to the executive channel."""
+- Redirect org-level financial questions to the executive channel.
+
+The INFRASTRUCTURE CONTEXT includes blocks for compute, GKE node pools (util, autoscaling, machine type), Cloud SQL instances (tier, backups, PITR, public IP), BigQuery datasets (on-demand vs slot reservations), Memorystore Redis & Memcached (tier, memory usage), load balancers (including idle), static IPs (including unused), NAT gateways, Cloud CDN backends, VPN tunnels, detailed egress by source+destination kind, and Cloud Storage buckets with tier, last-access-days, lifecycle, plus orphan persistent disks. Use these for right-sizing / cleanup questions."""
 
 _SYSTEM_PROMPTS = {
     "executive": _PROMPT_EXEC,
@@ -144,6 +150,123 @@ def _get_gemini_client():
 class IIAAAgent:
     def __init__(self, client_id: str):
         self.client_id = client_id
+
+    # ── Extended-services summary (top-N by cost) ─────────────────────────────
+    def _build_extended_blocks(self) -> dict:
+        """Per-service top-N summaries for databases, caches, kubernetes, network, storage.
+
+        Kept deliberately compact — summaries only — so the Gemini context cache
+        stays well under the 30k-token budget.
+        """
+        from ..models import Resource, Recommendation
+        from sqlalchemy import func
+        from . import ccoa as _ccoa_mod
+
+        def get(rtype):
+            return Resource.query.filter_by(client_id=self.client_id, resource_type=rtype).all()
+
+        def top_by_cost(resources, key_candidates=("monthlyCost",), n=10):
+            def _cost(r):
+                meta = r.raw_metadata_json or {}
+                for k in key_candidates:
+                    if k in meta:
+                        v = meta[k] or 0
+                        if k == "hourlyCost":
+                            v = float(v) * 730
+                        return float(v)
+                return 0
+            return sorted(resources, key=_cost, reverse=True)[:n]
+
+        sql = top_by_cost(get("sql.instance"), ("monthlyCost", "hourlyCost"), 10)
+        bq  = top_by_cost(get("bigquery.dataset"), ("monthlyCost",), 10)
+        redis = top_by_cost(get("redis.instance"), ("monthlyCost",), 10)
+        memcached = get("memcache.instance")
+        clusters = get("gke.cluster")
+        nodepools = top_by_cost(get("gke.nodepool"), ("monthlyCost",), 15)
+        lbs = get("network.loadbalancer")
+        ips = get("network.address")
+        cdn = get("network.cdn")
+        egress = get("network.egress")
+        buckets = top_by_cost(get("storage.bucket"), ("monthlyCost",), 10)
+        orphan_disks = get("storage.orphan_disk")
+
+        def summarise(r, fields):
+            meta = r.raw_metadata_json or {}
+            out = {"name": r.resource_name, "region": r.region}
+            for f in fields:
+                if f in meta:
+                    out[f] = meta[f]
+            return out
+
+        # Savings rollups
+        agent_c = _ccoa_mod.CCOAAgent(self.client_id)
+        savings_by_category = agent_c.savings_by_category()
+
+        idle_lbs = sum(1 for l in lbs if (l.raw_metadata_json or {}).get("idle"))
+        unused_ips = sum(1 for i in ips if not (i.raw_metadata_json or {}).get("inUse", True))
+        unused_ip_cost = round(
+            sum((i.raw_metadata_json or {}).get("monthlyCost", 0)
+                for i in ips if not (i.raw_metadata_json or {}).get("inUse", True)),
+            2,
+        )
+
+        return {
+            "databases": {
+                "sql_instances": [summarise(r, ("tier", "vcpus", "memoryGb",
+                                                "currentCpuUtilization", "currentMemoryUtilization",
+                                                "backupRetentionDays", "pointInTimeRecoveryEnabled",
+                                                "publicIpEnabled", "monthlyCost", "hourlyCost",
+                                                "availabilityType")) for r in sql],
+                "bigquery_datasets": [summarise(r, ("pricingModel", "slotCommitment",
+                                                   "avgSlotUtilization", "bytesScanned30dTb",
+                                                   "totalStorageGb", "monthlyCost")) for r in bq],
+            },
+            "caches": {
+                "redis_instances": [summarise(r, ("tier", "memorySizeGb", "currentUsagePct",
+                                                  "monthlyCost", "role")) for r in redis],
+                "memcached_instances": [summarise(r, ("memorySizeMbPerNode",
+                                                       "currentUsagePct", "monthlyCost")) for r in memcached],
+            },
+            "kubernetes": {
+                "clusters": [summarise(r, ("nodeCount", "currentMasterVersion", "endOfLifeDate",
+                                            "locationType", "monthlyControlPlaneCost"))
+                              for r in clusters],
+                "node_pools_top_cost": [summarise(r, ("machineType", "currentNodeCount",
+                                                      "autoscalingEnabled", "currentCpuUtilization",
+                                                      "currentMemoryUtilization", "monthlyCost"))
+                                        for r in nodepools],
+            },
+            "network": {
+                "load_balancers_summary": {
+                    "total": len(lbs),
+                    "idle": idle_lbs,
+                    "idle_examples": [summarise(r, ("type", "monthlyCost", "totalGb30d"))
+                                       for r in lbs if (r.raw_metadata_json or {}).get("idle")][:5],
+                },
+                "static_ips_summary": {
+                    "total": len(ips),
+                    "unused": unused_ips,
+                    "unused_monthly_cost_usd": unused_ip_cost,
+                },
+                "cdn_backends": [summarise(r, ("enabled", "cacheHitRatio", "totalGbServed30d",
+                                                "monthlyCost")) for r in cdn],
+                "egress_top_sources": sorted(
+                    [{"region": (e.raw_metadata_json or {}).get("region") or e.region,
+                      "totalGb30d": (e.raw_metadata_json or {}).get("totalGb30d", 0),
+                      "totalMonthlyCost": (e.raw_metadata_json or {}).get("totalMonthlyCost", 0)}
+                     for e in egress],
+                    key=lambda x: -(x.get("totalMonthlyCost") or 0),
+                )[:5],
+            },
+            "storage": {
+                "buckets_top_cost": [summarise(r, ("storageClass", "sizeGb", "lastAccessDays",
+                                                    "lifecycleRulesConfigured", "publicAccess",
+                                                    "monthlyCost")) for r in buckets],
+                "orphan_disks": [summarise(r, ("sizeGb", "diskType", "detachedDays", "monthlyCost"))
+                                  for r in orphan_disks],
+            },
+            "savings_by_category": savings_by_category,
+        }
 
     # ── Rich context snapshot ─────────────────────────────────────────────────
 
@@ -267,6 +390,7 @@ class IIAAAgent:
             log.debug("GKE fetch failed: %s", e)
 
         # ── DevOps-restricted context (no org billing) ───────────────────────
+        extended = self._build_extended_blocks()
         if role == "devops":
             return json.dumps({
                 "company": "NexGen Studios",
@@ -289,6 +413,7 @@ class IIAAAgent:
                 },
                 "recommendations": [r for r in rec_list if r["agent"] == "CCOA"],
                 "gke_clusters": gke_clusters,
+                **extended,
             }, indent=2)
 
         # ── Full context for exec / techlead ─────────────────────────────────
@@ -362,6 +487,7 @@ class IIAAAgent:
             },
             "recommendations": rec_list,
             "gke_clusters": gke_clusters,
+            **extended,
         }, indent=2)
 
     # ── Celery: build and cache snapshots per role ────────────────────────────

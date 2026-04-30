@@ -193,6 +193,205 @@ def ingest_security():
         _log_finish(log_id, error=e)
 
 
+# ─── Generic helper to refresh typed resource rows ───────────────────────────
+def _refresh_resources(resource_type: str, items: list, name_key: str = "name",
+                      region_key: str = "region", status_key: str = "state",
+                      default_status: str = "RUNNING"):
+    """Upsert a list of mock-GCP items as Resource rows of the given type.
+
+    Rows of this resource_type that are no longer present in `items` are
+    deleted so the table mirrors the live source of truth.
+    """
+    seen_names = set()
+    for item in items:
+        name = item.get(name_key) or item.get("datasetId") or item.get("displayName")
+        if not name:
+            continue
+        seen_names.add(name)
+        region = item.get(region_key) or item.get("location") or ""
+        status = item.get(status_key) if status_key else None
+        status = status or default_status
+        existing = Resource.query.filter_by(
+            client_id=CLIENT_ID, resource_type=resource_type, resource_name=name
+        ).first()
+        if existing:
+            existing.raw_metadata_json = item
+            existing.status = status
+            existing.region = region
+            existing.tags_json = item.get("tags") or item.get("labels") or {}
+            existing.last_ingest_ts = datetime.utcnow()
+        else:
+            db.session.add(Resource(
+                client_id=CLIENT_ID,
+                resource_type=resource_type,
+                resource_name=name,
+                region=region,
+                tags_json=item.get("tags") or item.get("labels") or {},
+                raw_metadata_json=item,
+                status=status,
+            ))
+
+    # Remove stale rows for this type
+    stale = Resource.query.filter_by(client_id=CLIENT_ID, resource_type=resource_type).all()
+    for r in stale:
+        if r.resource_name not in seen_names:
+            db.session.delete(r)
+    return len(seen_names)
+
+
+# ─── Database Ingestion (Cloud SQL + BigQuery) ───────────────────────────────
+@celery.task(name="app.tasks.ingest_databases")
+def ingest_databases():
+    db.session.remove()
+    log_id = _log_start(CLIENT_ID, "ingest_databases")
+    try:
+        total = 0
+        sql = _gcp(f"/sql/v1/projects/{PROJECT}/instances").get("items", [])
+        total += _refresh_resources("sql.instance", sql, status_key="state")
+
+        bq = _gcp(f"/bigquery/v2/projects/{PROJECT}/datasets").get("datasets", [])
+        total += _refresh_resources("bigquery.dataset", bq, name_key="datasetId",
+                                     region_key="location", status_key=None,
+                                     default_status="ACTIVE")
+        db.session.commit()
+        _log_finish(log_id, total)
+        log.info("Ingested %d database resources", total)
+    except Exception as e:
+        db.session.rollback()
+        _log_finish(log_id, error=e)
+        log.error("ingest_databases failed: %s", e)
+
+
+# ─── Cache Ingestion (Memorystore Redis + Memcached) ─────────────────────────
+@celery.task(name="app.tasks.ingest_caches")
+def ingest_caches():
+    db.session.remove()
+    log_id = _log_start(CLIENT_ID, "ingest_caches")
+    try:
+        total = 0
+        redis = _gcp(f"/redis/v1/projects/{PROJECT}/locations/-/instances").get("instances", [])
+        total += _refresh_resources("redis.instance", redis, status_key="state")
+
+        mc = _gcp(f"/memcache/v1/projects/{PROJECT}/locations/-/instances").get("instances", [])
+        total += _refresh_resources("memcache.instance", mc, status_key="state")
+        db.session.commit()
+        _log_finish(log_id, total)
+        log.info("Ingested %d cache resources", total)
+    except Exception as e:
+        db.session.rollback()
+        _log_finish(log_id, error=e)
+        log.error("ingest_caches failed: %s", e)
+
+
+# ─── Kubernetes Ingestion (GKE clusters + node pools) ────────────────────────
+@celery.task(name="app.tasks.ingest_kubernetes")
+def ingest_kubernetes():
+    db.session.remove()
+    log_id = _log_start(CLIENT_ID, "ingest_kubernetes")
+    try:
+        data = _gcp(f"/container/v2/projects/{PROJECT}/locations/-/clusters")
+        clusters = data.get("clusters", [])
+        total = _refresh_resources("gke.cluster", clusters, status_key="status")
+
+        # Flatten node pools into their own resource rows for granular scaling recs
+        all_pools = []
+        for c in clusters:
+            for p in c.get("nodePools", []) or []:
+                # enrich with cluster context
+                p2 = dict(p)
+                p2["clusterName"] = c["name"]
+                p2["clusterLocation"] = c["location"]
+                p2["region"] = c["location"]
+                p2["name"] = f"{c['name']}/{p['name']}"
+                all_pools.append(p2)
+        total += _refresh_resources("gke.nodepool", all_pools, status_key=None,
+                                     default_status="RUNNING")
+        db.session.commit()
+        _log_finish(log_id, total)
+        log.info("Ingested %d kubernetes resources", total)
+    except Exception as e:
+        db.session.rollback()
+        _log_finish(log_id, error=e)
+        log.error("ingest_kubernetes failed: %s", e)
+
+
+# ─── Network Ingestion (LBs, IPs, NAT, CDN, VPN, detailed egress) ────────────
+@celery.task(name="app.tasks.ingest_network")
+def ingest_network():
+    db.session.remove()
+    log_id = _log_start(CLIENT_ID, "ingest_network")
+    try:
+        total = 0
+        lbs = _gcp(f"/compute/v1/projects/{PROJECT}/aggregatedList/loadBalancers").get("items", [])
+        total += _refresh_resources("network.loadbalancer", lbs, status_key="status")
+
+        ips = _gcp(f"/compute/v1/projects/{PROJECT}/aggregatedList/addresses").get("items", [])
+        total += _refresh_resources("network.address", ips, status_key="status")
+
+        nats = _gcp(f"/compute/v1/projects/{PROJECT}/aggregatedList/routers/nats").get("items", [])
+        total += _refresh_resources("network.nat", nats, status_key=None,
+                                     default_status="RUNNING")
+
+        cdn = _gcp(f"/cdn/v1/projects/{PROJECT}/backends").get("items", [])
+        total += _refresh_resources("network.cdn", cdn, status_key=None,
+                                     default_status="ACTIVE")
+
+        vpns = _gcp(f"/compute/v1/projects/{PROJECT}/aggregatedList/vpnTunnels").get("items", [])
+        total += _refresh_resources("network.vpn", vpns, status_key=None,
+                                     default_status="ESTABLISHED")
+
+        # Egress breakdown is a snapshot collection — store one row per source region
+        egress = _gcp(f"/compute/v1/projects/{PROJECT}/detailedEgress").get("egress", [])
+        egress_by_src = {}
+        for row in egress:
+            src = row["sourceRegion"]
+            egress_by_src.setdefault(src, []).append(row)
+        egress_items = [{
+            "name": f"egress-{src}",
+            "region": src,
+            "tags": {"kind": "egress-aggregate"},
+            "rows": rows,
+            "totalGb30d": round(sum(r["gb30d"] for r in rows), 2),
+            "totalMonthlyCost": round(sum(r["monthlyCost"] for r in rows), 2),
+        } for src, rows in egress_by_src.items()]
+        total += _refresh_resources("network.egress", egress_items, status_key=None,
+                                     default_status="ACTIVE")
+
+        db.session.commit()
+        _log_finish(log_id, total)
+        log.info("Ingested %d network resources", total)
+    except Exception as e:
+        db.session.rollback()
+        _log_finish(log_id, error=e)
+        log.error("ingest_network failed: %s", e)
+
+
+# ─── Storage Extended Ingestion (buckets + orphan disks + snapshots) ─────────
+@celery.task(name="app.tasks.ingest_storage_ext")
+def ingest_storage_ext():
+    db.session.remove()
+    log_id = _log_start(CLIENT_ID, "ingest_storage_ext")
+    try:
+        total = 0
+        buckets = _gcp("/storage/v2/b").get("items", [])
+        total += _refresh_resources("storage.bucket", buckets, region_key="location",
+                                     status_key=None, default_status="ACTIVE")
+
+        disks = _gcp(f"/compute/v1/projects/{PROJECT}/aggregatedList/orphanDisks").get("items", [])
+        total += _refresh_resources("storage.orphan_disk", disks, status_key="status")
+
+        snaps = _gcp(f"/compute/v1/projects/{PROJECT}/snapshotPolicies").get("items", [])
+        total += _refresh_resources("storage.snapshot_policy", snaps, status_key=None,
+                                     default_status="ACTIVE")
+        db.session.commit()
+        _log_finish(log_id, total)
+        log.info("Ingested %d extended-storage resources", total)
+    except Exception as e:
+        db.session.rollback()
+        _log_finish(log_id, error=e)
+        log.error("ingest_storage_ext failed: %s", e)
+
+
 # ─── Master Ingestion Task ───────────────────────────────────────────────────
 @celery.task(name="app.tasks.ingest_all")
 def ingest_all():
@@ -200,6 +399,11 @@ def ingest_all():
     log.info("Starting full GCP ingestion cycle...")
     ingest_billing_full.delay()
     ingest_compute.delay()
+    ingest_databases.delay()
+    ingest_caches.delay()
+    ingest_kubernetes.delay()
+    ingest_network.delay()
+    ingest_storage_ext.delay()
     ingest_billing.delay()
     ingest_security.delay()
     run_ccoa.delay()

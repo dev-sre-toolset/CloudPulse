@@ -260,6 +260,10 @@ def executive_savings():
     all_recs = Recommendation.query.filter_by(client_id=CLIENT_ID, status="new").all()
     total_savings = sum(float(r.potential_savings or 0) for r in all_recs)
 
+    agent = CCOAAgent(CLIENT_ID)
+    savings_by_category = agent.savings_by_category()
+    savings_by_subcategory = agent.savings_by_subcategory()
+
     return jsonify({
         "summary": {
             "total_identified_annual_savings": round(total_savings, 2),
@@ -274,6 +278,8 @@ def executive_savings():
         "modernisation_candidates": modernisation_candidates[:20],
         "idle_resource_count": len(idle_recs),
         "idle_resource_annual_savings": round(unused_savings, 2),
+        "savings_by_category": savings_by_category,
+        "savings_by_subcategory": savings_by_subcategory,
     })
 
 

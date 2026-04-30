@@ -72,6 +72,12 @@ CREATE TABLE IF NOT EXISTS recommendations (
     persona             VARCHAR(50) NOT NULL CHECK (persona IN ('executive','techlead','devops','all')),
     severity            VARCHAR(20) NOT NULL DEFAULT 'medium'
                         CHECK (severity IN ('critical','high','medium','low','info')),
+    category            VARCHAR(50) NOT NULL DEFAULT 'other'
+                        CHECK (category IN (
+                            'managed_scaling','instance_optimization','storage_management',
+                            'network_optimization','commitment','automation',
+                            'observability','security','other')),
+    subcategory         VARCHAR(100),
     title               VARCHAR(500) NOT NULL,
     description_md      TEXT,
     remediation_steps_json JSONB DEFAULT '[]',
@@ -82,10 +88,11 @@ CREATE TABLE IF NOT EXISTS recommendations (
     updated_at          TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
-CREATE INDEX IF NOT EXISTS idx_rec_client   ON recommendations(client_id);
-CREATE INDEX IF NOT EXISTS idx_rec_persona  ON recommendations(persona);
-CREATE INDEX IF NOT EXISTS idx_rec_status   ON recommendations(status);
-CREATE INDEX IF NOT EXISTS idx_rec_severity ON recommendations(severity);
+CREATE INDEX IF NOT EXISTS idx_rec_client    ON recommendations(client_id);
+CREATE INDEX IF NOT EXISTS idx_rec_persona   ON recommendations(persona);
+CREATE INDEX IF NOT EXISTS idx_rec_status    ON recommendations(status);
+CREATE INDEX IF NOT EXISTS idx_rec_severity  ON recommendations(severity);
+CREATE INDEX IF NOT EXISTS idx_rec_category  ON recommendations(client_id, category);
 
 -- ─── Security Checks ────────────────────────────────────────────────────────
 CREATE TABLE IF NOT EXISTS security_checks (
@@ -220,3 +227,21 @@ CREATE TRIGGER trg_users_updated
 CREATE TRIGGER trg_tasks_updated
     BEFORE UPDATE ON tasks
     FOR EACH ROW EXECUTE FUNCTION update_updated_at();
+
+-- ─── In-place upgrade for existing deployments ────────────────────────────────
+-- Postgres initdb only runs /docker-entrypoint-initdb.d/*.sql when the data
+-- volume is EMPTY. For existing volumes we add category/subcategory here so
+-- a `docker compose up` without `-v` still picks up the new schema.
+DO $$
+BEGIN
+    IF NOT EXISTS (
+        SELECT 1 FROM information_schema.columns
+        WHERE table_name = 'recommendations' AND column_name = 'category'
+    ) THEN
+        ALTER TABLE recommendations
+            ADD COLUMN category    VARCHAR(50) NOT NULL DEFAULT 'other',
+            ADD COLUMN subcategory VARCHAR(100);
+        CREATE INDEX IF NOT EXISTS idx_rec_category
+            ON recommendations(client_id, category);
+    END IF;
+END$$;

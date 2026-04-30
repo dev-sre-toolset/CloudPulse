@@ -88,4 +88,9 @@ export const recsApi = {
   updateStatus: (id, status)  => api.put(`/v1/recommendations/${id}/status`, { new_status: status }),
 }
 
+// ── Extended services (new DevOps pages) ──────────────────────────────────────
+export const servicesApi = {
+  all: () => api.get('/v1/dashboard/devops/services'),
+}
+
 export default api

@@ -12,16 +12,20 @@ CLIENT_ID = Config.DEFAULT_CLIENT_ID
 
 @rec_bp.get("/")
 def list_recommendations():
-    persona   = request.args.get("persona")
-    severity  = request.args.get("severity")
-    status    = request.args.get("status", "new")
-    agent     = request.args.get("agent")
+    persona      = request.args.get("persona")
+    severity     = request.args.get("severity")
+    status       = request.args.get("status", "new")
+    agent        = request.args.get("agent")
+    category     = request.args.get("category")
+    subcategory  = request.args.get("subcategory")
 
     q = Recommendation.query.filter_by(client_id=CLIENT_ID)
-    if persona:  q = q.filter(Recommendation.persona.in_([persona, "all"]))
-    if severity: q = q.filter_by(severity=severity)
-    if status:   q = q.filter_by(status=status)
-    if agent:    q = q.filter_by(agent_source=agent)
+    if persona:     q = q.filter(Recommendation.persona.in_([persona, "all"]))
+    if severity:    q = q.filter_by(severity=severity)
+    if status:      q = q.filter_by(status=status)
+    if agent:       q = q.filter_by(agent_source=agent)
+    if category:    q = q.filter_by(category=category)
+    if subcategory: q = q.filter_by(subcategory=subcategory)
 
     recs = q.order_by(Recommendation.severity.desc(), Recommendation.potential_savings.desc()).all()
     return jsonify([_rec_to_dict(r) for r in recs])
@@ -57,6 +61,8 @@ def _rec_to_dict(r: Recommendation, full: bool = False) -> dict:
         "agent_source": r.agent_source,
         "persona": r.persona,
         "severity": r.severity,
+        "category": r.category or "other",
+        "subcategory": r.subcategory,
         "title": r.title,
         "potential_savings": float(r.potential_savings or 0),
         "status": r.status,

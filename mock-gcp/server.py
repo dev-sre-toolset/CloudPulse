@@ -15,9 +15,23 @@ from dotenv import load_dotenv
 from flask import Flask, jsonify, request
 import numpy as np
 
+from services import BLUEPRINTS as EXT_BLUEPRINTS
+from services import cloudsql as _cloudsql_mod
+from services import memorystore as _redis_mod
+from services import bigquery as _bq_mod
+from services import gke_pools as _gke_mod
+from services import loadbalancers as _lb_mod
+from services import network_ext as _net_mod
+from services import storage_ext as _storage_mod
+from services import billing_ext as _billing_ext_mod
+
 load_dotenv()
 
 app = Flask(__name__)
+
+# Register extended-service blueprints
+for _bp in EXT_BLUEPRINTS:
+    app.register_blueprint(_bp)
 
 # ─── Deterministic seed for stable data ──────────────────────────────────────
 random.seed(42)
@@ -627,5 +641,15 @@ def spot_savings(project):
 if __name__ == "__main__":
     port = int(os.environ.get("PORT", 8080))
     print(f"[Mock GCP] Starting on port {port} — project: {PROJECT_ID}")
-    print(f"[Mock GCP] Loaded {len(_INSTANCES)} compute instances, {len(_BILLING)} billing records, {len(_SECURITY)} security checks")
+    print(f"[Mock GCP] Compute: {len(_INSTANCES)} instances | Billing: {len(_BILLING)} base records | Security: {len(_SECURITY)} checks")
+    print(f"[Mock GCP] Extended: "
+          f"{len(_cloudsql_mod._SQL)} SQL | "
+          f"{len(_redis_mod._REDIS)} Redis + {len(_redis_mod._MEMCACHED)} Memcached | "
+          f"{len(_bq_mod._DATASETS)} BQ | "
+          f"{len(_gke_mod._CLUSTERS)} GKE | "
+          f"{len(_lb_mod._LBS)} LB | "
+          f"{len(_net_mod._IPS)} IPs ({sum(1 for i in _net_mod._IPS if not i['inUse'])} unused) | "
+          f"{len(_net_mod._NATS)} NAT | {len(_net_mod._CDN)} CDN | {len(_net_mod._VPNS)} VPN | "
+          f"{len(_storage_mod._BUCKETS)} buckets | {len(_storage_mod._DISKS)} orphan disks | {len(_storage_mod._SNAPS)} snapshot policies | "
+          f"{len(_billing_ext_mod._BILLING_EXT)} ext-billing records")
     app.run(host="0.0.0.0", port=port, debug=False)

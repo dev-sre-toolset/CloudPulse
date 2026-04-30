@@ -163,6 +163,55 @@ export default function SavingsPage() {
         />
       </div>
 
+      {/* ── Savings by Category ── */}
+      {(data?.savings_by_category || []).length > 0 && (
+        <section className="pt-2">
+          <div className="flex items-center gap-2 mb-4 pb-3 border-b border-surface-border">
+            <TrendingDown className="w-4 h-4 text-brand-light" />
+            <h2 className="text-sm font-semibold text-white">Savings by Category</h2>
+            <span className="ml-auto text-xs text-gray-500">{(data.savings_by_category || []).length} categories</span>
+          </div>
+          <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-3">
+            {(data.savings_by_category || []).sort((a, b) => b.annual_savings - a.annual_savings).map(c => {
+              const labels = {
+                managed_scaling:       'Managed Services Scaling',
+                instance_optimization: 'Instance Optimisation',
+                storage_management:    'Storage Management',
+                network_optimization:  'Network Optimisations',
+                commitment:            'Commitment Discounts',
+                automation:            'Schedule-Based Automation',
+                security:              'Security Fixes',
+                observability:         'Observability Cost',
+                other:                 'Other',
+              }
+              const colors = {
+                managed_scaling:       'bg-blue-500/70',
+                instance_optimization: 'bg-purple-500/70',
+                storage_management:    'bg-green-500/70',
+                network_optimization:  'bg-amber-500/70',
+                commitment:            'bg-cyan-500/70',
+                automation:            'bg-pink-500/70',
+                security:              'bg-red-500/70',
+                observability:         'bg-gray-500/70',
+                other:                 'bg-gray-600/70',
+              }
+              const total = (data.savings_by_category || []).reduce((sum, x) => sum + x.annual_savings, 0) || 1
+              const pct = (c.annual_savings / total) * 100
+              return (
+                <div key={c.category} className="bg-surface-card border border-surface-border rounded-xl p-4">
+                  <p className="text-xs text-gray-500 uppercase tracking-wider mb-1">{labels[c.category] || c.category}</p>
+                  <p className="text-xl font-bold text-white">{fmt(c.annual_savings)}</p>
+                  <p className="text-xs text-gray-500 mt-0.5">{c.count} opportunit{c.count === 1 ? 'y' : 'ies'} · {pct.toFixed(0)}% of total</p>
+                  <div className="h-2 rounded bg-surface-hover overflow-hidden mt-2">
+                    <div className={`h-full ${colors[c.category] || 'bg-gray-500/70'}`} style={{ width: `${pct}%` }} />
+                  </div>
+                </div>
+              )
+            })}
+          </div>
+        </section>
+      )}
+
       {/* ── Committed Use Discount ── */}
       <section className="pt-2">
         <div className="flex items-center gap-2 mb-4 pb-3 border-b border-surface-border">

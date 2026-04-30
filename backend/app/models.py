@@ -57,6 +57,8 @@ class Recommendation(db.Model):
     agent_source            = db.Column(db.String(50), nullable=False)
     persona                 = db.Column(db.String(50), nullable=False)
     severity                = db.Column(db.String(20), default="medium")
+    category                = db.Column(db.String(50), default="other", nullable=False)
+    subcategory             = db.Column(db.String(100), nullable=True)
     title                   = db.Column(db.String(500), nullable=False)
     description_md          = db.Column(db.Text)
     remediation_steps_json  = db.Column(db.JSON, default=list)

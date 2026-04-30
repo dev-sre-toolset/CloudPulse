@@ -76,16 +76,33 @@ def techlead_dashboard():
         "medium": [],
         "low": [],
     }
+    kanban_by_category = {
+        "managed_scaling": [],
+        "instance_optimization": [],
+        "storage_management": [],
+        "network_optimization": [],
+        "commitment": [],
+        "automation": [],
+        "security": [],
+        "other": [],
+    }
     for r in all_recs:
         bucket = r.severity if r.severity in kanban else "low"
-        kanban[bucket].append({
+        card = {
             "rec_id": r.rec_id,
             "title": r.title,
             "agent_source": r.agent_source,
+            "severity": r.severity,
+            "category": r.category or "other",
+            "subcategory": r.subcategory,
+            "potential_savings": float(r.potential_savings or 0),
             "status": r.status,
             "created_at": r.created_at.isoformat(),
             "description": (r.description_md or "")[:200],
-        })
+        }
+        kanban[bucket].append(card)
+        cat_bucket = card["category"] if card["category"] in kanban_by_category else "other"
+        kanban_by_category[cat_bucket].append(card)
 
     # ── GPU Utilization Heatmap ───────────────────────────────────────────────
     gpu_resources = Resource.query.filter_by(client_id=CLIENT_ID).all()
@@ -112,6 +129,7 @@ def techlead_dashboard():
         "compliance_trend_data": compliance_trend,
         "security_alerts": security_alerts,
         "kanban": kanban,
+        "kanban_by_category": kanban_by_category,
         "gpu_heatmap": gpu_heatmap,
         "kpis": {
             "total_resources": total_resources,

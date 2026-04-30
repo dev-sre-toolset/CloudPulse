@@ -58,6 +58,8 @@ class SCAAgent:
                 agent_source="SCA",
                 persona=persona,
                 severity=severity,
+                category="security",
+                subcategory=(example.check_id_external or "cis").lower(),
                 title=f"[{example.check_id_external}] {example.check_title} — {count} resource(s) affected",
                 description_md=(
                     f"**{count}** resource(s) failed check `{example.check_id_external}`: "
@@ -86,6 +88,8 @@ class SCAAgent:
                     agent_source="SCA",
                     persona="techlead",
                     severity="critical",
+                    category="security",
+                    subcategory="public_access",
                     title=f"CRITICAL: {r.resource_name} has PUBLIC network access enabled",
                     description_md=(
                         f"**{r.resource_name}** (type: `{r.resource_type}`, region: `{r.region}`) "
