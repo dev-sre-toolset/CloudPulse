@@ -81,7 +81,7 @@ def setup_status():
         client is not None
         and client.onboard_status == "setup_complete"
     )
-    app_name = client.client_name if client else "CCO Platform"
+    app_name = client.client_name if client else "CloudPulse"
     return jsonify({"setup_complete": setup_done, "app_name": app_name})
 
 @auth_bp.post("/register")
@@ -91,7 +91,7 @@ def register():
     Subsequent calls: creates a pending user → waits for admin approval.
     """
     data         = request.get_json(silent=True) or {}
-    app_name     = (data.get("app_name") or data.get("company_name") or "CCO Platform").strip()
+    app_name     = (data.get("app_name") or data.get("company_name") or "CloudPulse").strip()
     full_name    = (data.get("full_name") or "").strip()
     email        = (data.get("email") or "").strip().lower()
     password     = data.get("password", "")

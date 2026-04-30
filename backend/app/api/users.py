@@ -167,7 +167,7 @@ def get_settings():
     """Public — returns app name for branding."""
     from ..config import Config
     client = db.session.get(Client, Config.DEFAULT_CLIENT_ID)
-    return jsonify({"app_name": client.client_name if client else "CCO Platform"})
+    return jsonify({"app_name": client.client_name if client else "CloudPulse"})
 
 
 @users_bp.put("/settings")
@@ -181,4 +181,4 @@ def update_settings():
     if client and data.get("app_name", "").strip():
         client.client_name = data["app_name"].strip()
         db.session.commit()
-    return jsonify({"app_name": client.client_name if client else "CCO Platform"})
+    return jsonify({"app_name": client.client_name if client else "CloudPulse"})

@@ -1,6 +1,6 @@
 import { useNavigate, Link } from 'react-router-dom'
 import { useState } from 'react'
-import { Gamepad2, Loader2, Eye, EyeOff } from 'lucide-react'
+import { Activity, Loader2, Eye, EyeOff } from 'lucide-react'
 import { authApi } from '../services/api'
 import useStore from '../store'
 
@@ -59,9 +59,9 @@ export default function LoginPage() {
         {/* Logo */}
         <div className="text-center mb-8">
           <div className="inline-flex items-center justify-center w-14 h-14 bg-brand/20 rounded-2xl mb-4">
-            <Gamepad2 className="w-7 h-7 text-brand-light" />
+            <Activity className="w-7 h-7 text-brand-light" />
           </div>
-          <h1 className="text-2xl font-bold text-white">CCO Platform</h1>
+          <h1 className="text-2xl font-bold text-white">CloudPulse</h1>
           <p className="text-gray-500 text-sm mt-1">AI-Powered DevOps Assistant for Gaming</p>
         </div>
 

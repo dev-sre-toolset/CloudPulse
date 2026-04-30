@@ -24,7 +24,7 @@ const useStore = create((set, get) => ({
   token:      load('cco_token'),
   roles:      storedRoles,       // all assigned roles e.g. ["techlead","devops"]
   activeRole: storedActive,      // currently viewed role
-  appName:    load('cco_app_name') || 'CCO Platform',
+  appName:    load('cco_app_name') || 'CloudPulse',
 
   setAuth: (user, token) => {
     const roles  = user.roles?.length ? user.roles : [user.role].filter(Boolean)
@@ -51,7 +51,7 @@ const useStore = create((set, get) => ({
   logout: () => {
     ['cco_user','cco_token','cco_roles','cco_active_role','cco_persona','cco_app_name']
       .forEach((k) => localStorage.removeItem(k))
-    set({ user: null, token: null, roles: [], activeRole: null, appName: 'CCO Platform' })
+    set({ user: null, token: null, roles: [], activeRole: null, appName: 'CloudPulse' })
   },
 }))
 

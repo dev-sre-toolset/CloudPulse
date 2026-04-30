@@ -68,7 +68,7 @@ export default function SetupPage() {
               <input
                 value={appName}
                 onChange={(e) => setAppName(e.target.value)}
-                placeholder="e.g. NexGen Cloud Ops"
+                placeholder="e.g. CloudPulse"
                 className="w-full bg-surface border border-surface-border rounded-lg px-3 py-2.5 text-sm text-white placeholder-gray-600 focus:outline-none focus:border-brand focus:ring-1 focus:ring-brand/30"
                 autoFocus
               />

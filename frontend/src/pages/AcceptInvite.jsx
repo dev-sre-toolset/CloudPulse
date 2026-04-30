@@ -1,6 +1,6 @@
 import { useState } from 'react'
 import { useNavigate, useParams, Link } from 'react-router-dom'
-import { Gamepad2, Loader2 } from 'lucide-react'
+import { Activity, Loader2 } from 'lucide-react'
 import { authApi } from '../services/api'
 import useStore from '../store'
 
@@ -37,7 +37,7 @@ export default function AcceptInvitePage() {
       <div className="w-full max-w-md">
         <div className="text-center mb-8">
           <div className="inline-flex items-center justify-center w-14 h-14 bg-brand/20 rounded-2xl mb-4">
-            <Gamepad2 className="w-7 h-7 text-brand-light" />
+            <Activity className="w-7 h-7 text-brand-light" />
           </div>
           <h1 className="text-2xl font-bold text-white">Accept Invitation</h1>
           <p className="text-gray-500 text-sm mt-1">Set your password to activate your account</p>

@@ -1,6 +1,6 @@
 import { NavLink, useNavigate } from 'react-router-dom'
 import {
-  Zap, LogOut, Gamepad2, Settings,
+  Zap, LogOut, Activity, Settings,
   TrendingDown, ShieldAlert, Bot, LayoutDashboard,
   Database, HardDrive, Network, PieChart,
 } from 'lucide-react'
@@ -70,7 +70,7 @@ export default function Sidebar() {
     <aside className="w-56 flex flex-col bg-surface-card border-r border-surface-border shrink-0">
       {/* Logo — dynamic app name */}
       <div className="flex items-center gap-2 px-4 py-5 border-b border-surface-border">
-        <Gamepad2 className="text-brand w-6 h-6" />
+        <Activity className="text-brand w-6 h-6" />
         <span className="font-bold text-white text-sm tracking-wide truncate">{appName}</span>
       </div>
 
