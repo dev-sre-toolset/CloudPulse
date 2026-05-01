@@ -16,21 +16,21 @@ _CAT = {
 
 _CLI_STEPS = {
     "CIS-GCP-1.4": [
-        "gcloud iam service-accounts keys list --iam-account=<SA_EMAIL> --project=nexgen-studios-prod",
+        "gcloud iam service-accounts keys list --iam-account=<SA_EMAIL> --project=scaletech-prod",
         "gcloud iam service-accounts keys delete <KEY_ID> --iam-account=<SA_EMAIL>",
         "gcloud iam service-accounts keys create new-key.json --iam-account=<SA_EMAIL>",
     ],
     "CIS-GCP-1.5": [
-        "gcloud projects get-iam-policy nexgen-studios-prod --format=json | jq '.bindings[]|select(.role|contains(\"roles/owner\"))'",
-        "gcloud projects remove-iam-policy-binding nexgen-studios-prod --member=serviceAccount:<SA> --role=roles/owner",
-        "gcloud projects add-iam-policy-binding nexgen-studios-prod --member=serviceAccount:<SA> --role=roles/compute.admin",
+        "gcloud projects get-iam-policy scaletech-prod --format=json | jq '.bindings[]|select(.role|contains(\"roles/owner\"))'",
+        "gcloud projects remove-iam-policy-binding scaletech-prod --member=serviceAccount:<SA> --role=roles/owner",
+        "gcloud projects add-iam-policy-binding scaletech-prod --member=serviceAccount:<SA> --role=roles/compute.admin",
     ],
     "CIS-GCP-3.1": [
-        "gcloud compute networks list --filter='name=default' --project=nexgen-studios-prod",
-        "gcloud compute networks delete default --project=nexgen-studios-prod",
+        "gcloud compute networks list --filter='name=default' --project=scaletech-prod",
+        "gcloud compute networks delete default --project=scaletech-prod",
     ],
     "CIS-GCP-3.6": [
-        "gcloud compute firewall-rules list --filter='allowed.ports:22' --project=nexgen-studios-prod",
+        "gcloud compute firewall-rules list --filter='allowed.ports:22' --project=scaletech-prod",
         "gcloud compute firewall-rules update <RULE_NAME> --source-ranges=<OFFICE_CIDR>/32",
         "# Or remove the rule entirely:",
         "gcloud compute firewall-rules delete <RULE_NAME>",
@@ -40,7 +40,7 @@ _CLI_STEPS = {
         "gcloud compute instances add-metadata <INSTANCE> --metadata enable-oslogin=TRUE --zone=<ZONE>",
     ],
     "CIS-GCP-4.3": [
-        "gcloud compute instances list --filter='networkInterfaces.accessConfigs.natIP:*' --project=nexgen-studios-prod",
+        "gcloud compute instances list --filter='networkInterfaces.accessConfigs.natIP:*' --project=scaletech-prod",
         "gcloud compute instances delete-access-config <INSTANCE> --access-config-name='External NAT' --zone=<ZONE>",
     ],
     "CIS-GCP-5.1": [
@@ -49,11 +49,11 @@ _CLI_STEPS = {
         "gsutil iam ch -d allAuthenticatedUsers gs://<BUCKET_NAME>",
     ],
     "CIS-GCP-6.1": [
-        "gcloud sql instances patch <INSTANCE_NAME> --require-ssl --project=nexgen-studios-prod",
+        "gcloud sql instances patch <INSTANCE_NAME> --require-ssl --project=scaletech-prod",
     ],
     "CIS-GCP-6.2": [
-        "gcloud sql instances patch <INSTANCE_NAME> --no-assign-ip --project=nexgen-studios-prod",
-        "gcloud sql instances patch <INSTANCE_NAME> --network=projects/nexgen-studios-prod/global/networks/default",
+        "gcloud sql instances patch <INSTANCE_NAME> --no-assign-ip --project=scaletech-prod",
+        "gcloud sql instances patch <INSTANCE_NAME> --network=projects/scaletech-prod/global/networks/default",
     ],
 }
 
@@ -301,7 +301,7 @@ def devops_optimise():
                 "type": "shutdown", "label": "Decommission",
                 "detail": f"Instance is {r.status} — safe to delete",
                 "annual_savings": round(hourly * 24 * 30 * 12, 2),
-                "cli": f"gcloud compute instances delete {r.resource_name} --zone=<ZONE> --project=nexgen-studios-prod",
+                "cli": f"gcloud compute instances delete {r.resource_name} --zone=<ZONE> --project=scaletech-prod",
             })
             summary["shutdown_candidates"] += 1
 

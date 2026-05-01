@@ -17,8 +17,8 @@ class Config:
     REDIS_URL = os.environ.get("REDIS_URL", "redis://:redis_secret@localhost:6379/0")
 
     MOCK_GCP_BASE_URL = os.environ.get("MOCK_GCP_BASE_URL", "http://localhost:8080")
-    GCP_PROJECT_ID = os.environ.get("GCP_PROJECT_ID", "nexgen-studios-prod")
-    GCP_BILLING_ACCOUNT = os.environ.get("GCP_BILLING_ACCOUNT", "01A2B3-NEXGEN")
+    GCP_PROJECT_ID = os.environ.get("GCP_PROJECT_ID", "scaletech-prod")
+    GCP_BILLING_ACCOUNT = os.environ.get("GCP_BILLING_ACCOUNT", "01A2B3-SCALETECH")
 
     GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "")
     GEMINI_MODEL = os.environ.get("GEMINI_MODEL", "gemini-2.5-flash")

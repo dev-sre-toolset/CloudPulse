@@ -298,7 +298,7 @@ export default function SecurityPage() {
               <div className="px-5 py-3 border-t border-surface-border bg-surface-hover">
                 <p className="text-xs text-gray-500 flex items-center gap-2">
                   <Info className="w-3.5 h-3.5 shrink-0" />
-                  Contact your Tech Lead for detailed remediation planning.
+                  Contact your Engineering Lead for detailed remediation planning.
                 </p>
               </div>
             </>

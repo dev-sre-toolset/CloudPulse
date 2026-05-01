@@ -272,10 +272,10 @@ def demo_login():
         return jsonify({"error": "Demo login disabled in production"}), 403
 
     DEMO_MAP = {
-        "executive": "cfo@nexgen.io",
-        "techlead":  "sreLead@nexgen.io",
-        "devops":    "devops1@nexgen.io",
-        "admin":     "admin@nexgen.io",
+        "executive": "cfo@scaletech.xyz",
+        "techlead":  "englead@scaletech.xyz",
+        "devops":    "devops1@scaletech.xyz",
+        "admin":     "admin@scaletech.xyz",
     }
     data   = request.get_json(silent=True) or {}
     persona = data.get("persona", "executive")

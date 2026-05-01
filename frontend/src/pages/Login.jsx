@@ -47,10 +47,10 @@ export default function LoginPage() {
   }
 
   const DEMO_USERS = [
-    { persona: 'admin',     label: 'Admin',         email: 'admin@nexgen.io' },
-    { persona: 'executive', label: 'Executive (CFO)', email: 'cfo@nexgen.io' },
-    { persona: 'techlead',  label: 'Tech Lead (SRE)', email: 'sreLead@nexgen.io' },
-    { persona: 'devops',    label: 'DevOps Engineer', email: 'devops1@nexgen.io' },
+    { persona: 'admin',     label: 'Admin',             email: 'admin@scaletech.xyz' },
+    { persona: 'executive', label: 'Executive (CFO)',   email: 'cfo@scaletech.xyz' },
+    { persona: 'techlead',  label: 'Engineering Lead',  email: 'englead@scaletech.xyz' },
+    { persona: 'devops',    label: 'DevOps Engineer',   email: 'devops1@scaletech.xyz' },
   ]
 
   return (

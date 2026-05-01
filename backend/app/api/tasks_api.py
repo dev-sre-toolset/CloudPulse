@@ -86,7 +86,7 @@ def create_task():
     claims = get_jwt()
     role   = claims.get("role")
     if role not in ("admin", "techlead"):
-        return jsonify({"error": "Only Tech Leads and Admins can create tasks"}), 403
+        return jsonify({"error": "Only Engineering Leads and Admins can create tasks"}), 403
 
     user_id  = get_jwt_identity()
     data     = request.get_json(silent=True) or {}
@@ -149,7 +149,7 @@ def update_task(task_id):
 def assign_task(task_id):
     claims = get_jwt()
     if claims.get("role") not in ("admin", "techlead"):
-        return jsonify({"error": "Only Tech Leads and Admins can assign tasks"}), 403
+        return jsonify({"error": "Only Engineering Leads and Admins can assign tasks"}), 403
 
     task = Task.query.filter_by(task_id=task_id, client_id=claims["client_id"]).first_or_404()
     data = request.get_json(silent=True) or {}

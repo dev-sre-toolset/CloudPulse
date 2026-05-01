@@ -23,16 +23,23 @@ def build_bq_datasets():
         for kind, location, purpose, pricing in dataset_kinds:
             storage_gb = rng.randint(500, 120_000) if purpose == "archival" else rng.randint(200, 25_000)
             tables = rng.randint(5, 60)
-            bytes_scanned_30d_tb = round(rng.uniform(0.5, 45.0), 2) if pricing == "on-demand" else round(rng.uniform(0.1, 12.0), 2)
+            # Realistic scan volume for a mid-size gaming estate: 0.2 – 12 TB / mo per dataset.
+            bytes_scanned_30d_tb = round(rng.uniform(0.2, 12.0), 2) if pricing == "on-demand" else round(rng.uniform(0.1, 6.0), 2)
             slot_commit = rng.choice([0, 100, 500, 1000]) if pricing == "flat-rate" else 0
-            avg_slot_util = round(rng.uniform(15, 85), 2) if slot_commit else 0
+            avg_slot_util = round(rng.uniform(35, 85), 2) if slot_commit else 0
             table_expiration_days = rng.choice([None, 365, 730]) if purpose == "archival" else rng.choice([None, 90, 180, 365])
             partition_expiration_days = rng.choice([None, 90, 365]) if purpose != "archival" else None
             long_term_fraction = rng.uniform(0.55, 0.85) if purpose == "archival" else rng.uniform(0.10, 0.55)
             active_gb  = round(storage_gb * (1 - long_term_fraction), 2)
             lt_gb      = round(storage_gb * long_term_fraction, 2)
             storage_cost_monthly = round(active_gb * 0.020 + lt_gb * 0.010, 2)
-            query_cost_monthly = round(bytes_scanned_30d_tb * 1024 * 5.0, 2) if pricing == "on-demand" else round(slot_commit * 0.04 * 730 / 100, 2)
+            # On-demand BQ queries are billed at $6.25 / TB scanned (current GCP list price).
+            # Flat-rate slots are ~$0.04 / slot-hour (monthly = slot_commit × 0.04 × 730 ÷ 100).
+            query_cost_monthly = (
+                round(bytes_scanned_30d_tb * 6.25, 2)
+                if pricing == "on-demand"
+                else round(slot_commit * 0.04 * 730 / 100, 2)
+            )
 
             datasets.append({
                 "datasetId": f"{game_slug(game)}_{kind}",
@@ -80,7 +87,7 @@ def list_reservations(project):
     avg_util = round(util_weighted / committed, 2) if committed else 0
     return jsonify({
         "reservations": [{
-            "name": "nexgen-default",
+            "name": "scaletech-default",
             "slotCapacity": total_slots,
             "avgUtilization": avg_util,
             "commitmentPlan": "ANNUAL" if total_slots else None,

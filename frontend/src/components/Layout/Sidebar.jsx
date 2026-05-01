@@ -3,6 +3,7 @@ import {
   Zap, LogOut, Activity, Settings,
   TrendingDown, ShieldAlert, Bot, LayoutDashboard,
   Database, HardDrive, Network, PieChart,
+  ShieldCheck, Wrench,
 } from 'lucide-react'
 import useStore from '../../store'
 import clsx from 'clsx'
@@ -18,12 +19,16 @@ const ROLE_NAV = {
     { section: 'AI',        items: [{ to: '/executive/ai', icon: Bot, label: 'AI Assist' }] },
   ],
   techlead: [
-    { section: 'Overview',  items: [{ to: '/techlead/dashboard', icon: LayoutDashboard, label: 'Dashboard' }] },
-    { section: 'Planning',  items: [
+    { section: 'Overview',    items: [{ to: '/techlead/dashboard', icon: LayoutDashboard, label: 'Dashboard' }] },
+    { section: 'Architecture', items: [
+      { to: '/techlead/reliability',  icon: ShieldCheck,  label: 'Reliability Improvements' },
+      { to: '/techlead/optimization', icon: Wrench,       label: 'Optimization Opportunities' },
+    ]},
+    { section: 'Planning',    items: [
       { to: '/techlead/savings',  icon: TrendingDown, label: 'Saving Opportunities' },
       { to: '/techlead/security', icon: ShieldAlert,  label: 'Security Vulnerabilities' },
     ]},
-    { section: 'AI',        items: [{ to: '/techlead/ai', icon: Bot, label: 'AI Assist' }] },
+    { section: 'AI',          items: [{ to: '/techlead/ai', icon: Bot, label: 'AI Assist' }] },
   ],
   devops: [
     { section: 'Overview',    items: [{ to: '/devops/dashboard', icon: LayoutDashboard, label: 'Dashboard' }] },
@@ -49,7 +54,7 @@ const ROLE_COLORS = {
 }
 
 const ROLE_LABELS = {
-  admin: 'Admin', executive: 'Executive', techlead: 'Tech Lead', devops: 'DevOps Engineer',
+  admin: 'Admin', executive: 'Executive', techlead: 'Engineering Lead', devops: 'DevOps Engineer',
 }
 
 export default function Sidebar() {

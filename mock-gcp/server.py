@@ -37,8 +37,8 @@ for _bp in EXT_BLUEPRINTS:
 random.seed(42)
 np.random.seed(42)
 
-PROJECT_ID = "nexgen-studios-prod"
-BILLING_ACCOUNT = "01A2B3-NEXGEN"
+PROJECT_ID = "scaletech-prod"
+BILLING_ACCOUNT = "01A2B3-SCALETECH"
 
 # ─── Game titles and regions ──────────────────────────────────────────────────
 GAME_TITLES = ["Galaxy Siege", "RaceX Online", "Battle Royale Z", "Dungeon Crawlers", "Neon Drift"]

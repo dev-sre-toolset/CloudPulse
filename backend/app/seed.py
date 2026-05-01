@@ -5,10 +5,10 @@ from werkzeug.security import generate_password_hash
 DEFAULT_CLIENT_ID = "00000000-0000-0000-0000-000000000001"
 
 DEMO_USERS = [
-    {"email": "admin@nexgen.io",    "full_name": "Alex Admin",   "role": "admin"},
-    {"email": "cfo@nexgen.io",      "full_name": "Jordan CFO",   "role": "executive"},
-    {"email": "sreLead@nexgen.io",  "full_name": "Sam SRE Lead", "role": "techlead"},
-    {"email": "devops1@nexgen.io",  "full_name": "Devon Ops",    "role": "devops"},
+    {"email": "admin@scaletech.xyz",    "full_name": "Alex Admin",         "role": "admin"},
+    {"email": "cfo@scaletech.xyz",      "full_name": "Jordan CFO",         "role": "executive"},
+    {"email": "englead@scaletech.xyz",  "full_name": "Sam Engineering Lead","role": "techlead"},
+    {"email": "devops1@scaletech.xyz",  "full_name": "Devon Ops",          "role": "devops"},
 ]
 
 DEMO_PASSWORD = "demo1234"

@@ -6,7 +6,7 @@ import useStore from '../../store'
 
 const ROLE_LABELS = {
   executive: 'Executive',
-  techlead:  'Tech Lead',
+  techlead:  'Engineering Lead',
   devops:    'DevOps Engineer',
 }
 
@@ -17,14 +17,16 @@ const ROLE_COLORS = {
 }
 
 const SUBTITLES = {
-  '/executive': { base: 'Executive',  sub: 'Strategic Financial Planning' },
-  '/techlead':  { base: 'Tech Lead',  sub: 'Reliability, Security & Projects' },
-  '/devops':    { base: 'DevOps',     sub: 'Tactical Optimisation & Config' },
-  '/admin':     { base: 'Admin',      sub: 'User Management & Settings' },
+  '/executive': { base: 'Executive',        sub: 'Strategic Financial Planning' },
+  '/techlead':  { base: 'Engineering Lead', sub: 'Reliability, Architecture & Security' },
+  '/devops':    { base: 'DevOps',           sub: 'Tactical Optimisation & Config' },
+  '/admin':     { base: 'Admin',            sub: 'User Management & Settings' },
 }
 const PAGE_LABELS = {
   dashboard: 'Dashboard', savings: 'Saving Opportunities',
   security: 'Security Vulnerabilities', optimise: 'Optimise',
+  reliability: 'Reliability Improvements',
+  optimization: 'Optimization Opportunities',
   ai: 'AI Assist',
 }
 

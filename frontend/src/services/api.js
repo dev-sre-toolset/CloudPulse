@@ -31,9 +31,11 @@ export const executiveApi = {
 }
 
 export const techleadApi = {
-  getDashboard: () => api.get('/v1/dashboard/techlead'),
-  getSavings:   () => api.get('/v1/dashboard/techlead/savings'),
-  getSecurity:  () => api.get('/v1/dashboard/techlead/security'),
+  getDashboard:    () => api.get('/v1/dashboard/techlead'),
+  getSavings:      () => api.get('/v1/dashboard/techlead/savings'),
+  getSecurity:     () => api.get('/v1/dashboard/techlead/security'),
+  getReliability:  () => api.get('/v1/dashboard/techlead/reliability'),
+  getOptimization: () => api.get('/v1/dashboard/techlead/optimization'),
 }
 
 export const devopsApi = {

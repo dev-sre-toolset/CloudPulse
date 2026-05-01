@@ -11,7 +11,7 @@ const ROLE_COLORS = {
   devops:    'bg-green-500/20  text-green-300',
 }
 const ALL_ROLES    = ['executive', 'techlead', 'devops']
-const ROLE_LABELS  = { executive: 'Executive', techlead: 'Tech Lead', devops: 'DevOps' }
+const ROLE_LABELS  = { executive: 'Executive', techlead: 'Engineering Lead', devops: 'DevOps' }
 
 // ── Invite modal ──────────────────────────────────────────────────────────────
 function InviteModal({ onClose, onInvited }) {
@@ -71,7 +71,7 @@ function InviteModal({ onClose, onInvited }) {
               <select value={form.role} onChange={(e) => setForm((p) => ({ ...p, role: e.target.value }))}
                 className="w-full bg-surface border border-surface-border rounded-lg px-3 py-2.5 text-sm text-white focus:outline-none focus:border-brand">
                 <option value="executive">C-Level Executive</option>
-                <option value="techlead">Tech Lead / SRE</option>
+                <option value="techlead">Engineering Lead</option>
                 <option value="devops">DevOps Engineer</option>
                 <option value="admin">Admin</option>
               </select>
@@ -203,7 +203,7 @@ export default function AdminPage() {
         {[
           { icon: Users,     label: 'Total Users', value: stats.total,    color: 'text-white' },
           { icon: Activity,  label: 'Active',       value: stats.active,   color: 'text-green-400' },
-          { icon: Shield,    label: 'Tech Leads',   value: stats.techlead, color: 'text-amber-400' },
+          { icon: Shield,    label: 'Engineering Leads', value: stats.techlead, color: 'text-amber-400' },
           { icon: Settings2, label: 'DevOps',       value: stats.devops,   color: 'text-blue-400' },
         ].map(({ icon: Icon, label, value, color }) => (
           <div key={label} className="bg-surface-card border border-surface-border rounded-xl p-4 flex items-center gap-3">

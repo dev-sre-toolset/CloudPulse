@@ -15,9 +15,11 @@ import ExecSavings    from './pages/Executive/Savings'
 import ExecSecurity   from './pages/Executive/Security'
 
 // TechLead sub-pages
-import TechDashboard  from './pages/TechLead/Dashboard'
-import TechSavings    from './pages/TechLead/Savings'
-import TechSecurity   from './pages/TechLead/Security'
+import TechDashboard    from './pages/TechLead/Dashboard'
+import TechSavings      from './pages/TechLead/Savings'
+import TechSecurity     from './pages/TechLead/Security'
+import TechReliability  from './pages/TechLead/Reliability'
+import TechOptimization from './pages/TechLead/Optimization'
 
 // DevOps sub-pages
 import DevDashboard          from './pages/DevOps/Dashboard'
@@ -97,10 +99,12 @@ export default function App() {
 
             {/* TechLead */}
             <Route path="techlead" element={<Navigate to="/techlead/dashboard" replace />} />
-            <Route path="techlead/dashboard" element={<RoleRoute allowed={['techlead']}><TechDashboard /></RoleRoute>} />
-            <Route path="techlead/savings"   element={<RoleRoute allowed={['techlead']}><TechSavings /></RoleRoute>} />
-            <Route path="techlead/security"  element={<RoleRoute allowed={['techlead']}><TechSecurity /></RoleRoute>} />
-            <Route path="techlead/ai"        element={<RoleRoute allowed={['executive','techlead','devops']}><AIAssist /></RoleRoute>} />
+            <Route path="techlead/dashboard"    element={<RoleRoute allowed={['techlead']}><TechDashboard /></RoleRoute>} />
+            <Route path="techlead/reliability"  element={<RoleRoute allowed={['techlead']}><TechReliability /></RoleRoute>} />
+            <Route path="techlead/optimization" element={<RoleRoute allowed={['techlead']}><TechOptimization /></RoleRoute>} />
+            <Route path="techlead/savings"      element={<RoleRoute allowed={['techlead']}><TechSavings /></RoleRoute>} />
+            <Route path="techlead/security"     element={<RoleRoute allowed={['techlead']}><TechSecurity /></RoleRoute>} />
+            <Route path="techlead/ai"           element={<RoleRoute allowed={['executive','techlead','devops']}><AIAssist /></RoleRoute>} />
 
             {/* DevOps */}
             <Route path="devops" element={<Navigate to="/devops/dashboard" replace />} />

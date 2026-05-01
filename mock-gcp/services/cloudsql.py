@@ -43,7 +43,7 @@ def build_sql_instances():
 
             instances.append({
                 "name": f"sql-{game_slug(game)}-{env}-01",
-                "project": "nexgen-studios-prod",
+                "project": "scaletech-prod",
                 "databaseVersion": rng.choice(["POSTGRES_14", "POSTGRES_15", "MYSQL_8_0"]),
                 "region": region,
                 "gceZone": f"{region}-{rng.choice(['a','b','c'])}",
@@ -78,7 +78,7 @@ def build_sql_instances():
         spec = SQL_TIERS[tier]
         instances.append({
             "name": f"sql-{game_slug(game)}-reporting-archive",
-            "project": "nexgen-studios-prod",
+            "project": "scaletech-prod",
             "databaseVersion": "POSTGRES_13",
             "region": "us-central1",
             "gceZone": "us-central1-b",

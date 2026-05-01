@@ -2,7 +2,7 @@
 from flask import Blueprint, jsonify
 
 from ..extensions import db
-from ..models import Recommendation, SecurityCheck, Resource
+from ..models import Recommendation, SecurityCheck, Resource, BillingData
 from ..agents.sca import SCAAgent
 from ..config import Config
 
@@ -299,4 +299,427 @@ def techlead_security():
             "next_sprint": len(priority_buckets["P2 – Next Sprint"]),
             "backlog": len(priority_buckets["P3 – Backlog"]),
         },
+    })
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# Reliability & Optimization dashboards (Engineering Lead)
+# ══════════════════════════════════════════════════════════════════════════════
+# The Engineering Lead persona cares about two tensions:
+#   - Reliability: increase HA / redundancy / recovery posture (usually ↑ cost)
+#   - Optimization: architectural rearrangements to reduce cost without
+#                   meaningfully hurting reliability (usually ↓ cost)
+#
+# These endpoints inspect the mock-GCP metadata and synthesise recommendations
+# in both directions. They deliberately do not re-query the recommendations
+# table — Reliability findings are often *gaps* the CCOA doesn't flag (because
+# CCOA optimises for cost), while Optimization findings read the CCOA recs
+# through an architectural lens (consolidation, tier changes, region moves).
+
+
+def _sql_instances():
+    return Resource.query.filter_by(client_id=CLIENT_ID, resource_type="sql.instance").all()
+
+
+def _redis_instances():
+    return Resource.query.filter_by(client_id=CLIENT_ID, resource_type="redis.instance").all()
+
+
+def _gke_clusters():
+    return Resource.query.filter_by(client_id=CLIENT_ID, resource_type="gke.cluster").all()
+
+
+def _gke_nodepools():
+    return Resource.query.filter_by(client_id=CLIENT_ID, resource_type="gke.nodepool").all()
+
+
+def _load_balancers():
+    return Resource.query.filter_by(client_id=CLIENT_ID, resource_type="network.loadbalancer").all()
+
+
+def _buckets():
+    return Resource.query.filter_by(client_id=CLIENT_ID, resource_type="storage.bucket").all()
+
+
+def _meta(r):
+    return r.raw_metadata_json or {}
+
+
+def _tags(r):
+    return (_meta(r).get("tags") or {})
+
+
+def _env(r):
+    return _tags(r).get("env", "prod")
+
+
+@techlead_bp.get("/techlead/reliability")
+def techlead_reliability():
+    """Reliability Improvements — HA gaps, redundancy, backup posture.
+
+    These items generally *increase* cost. They are surfaced for the
+    Engineering Lead to weigh against RTO/RPO goals, not as quick wins.
+    """
+    findings = []
+    summary = {
+        "ha_gaps": 0, "backup_gaps": 0, "multiregion_gaps": 0,
+        "single_point_of_failure": 0, "estimated_cost_add_annual": 0.0,
+    }
+
+    # ── Prod Cloud SQL without HA (ZONAL instead of REGIONAL) ────────────────
+    for r in _sql_instances():
+        meta = _meta(r)
+        if _env(r) != "prod":
+            continue
+        avail = meta.get("availabilityType", "ZONAL")
+        monthly = float(meta.get("monthlyCost", 0) or 0)
+        if avail != "REGIONAL":
+            # HA adds ~70% to Cloud SQL cost (duplicate instance + sync replication)
+            cost_delta = monthly * 0.70 * 12
+            findings.append({
+                "area": "database_ha",
+                "severity": "high",
+                "resource_id": r.resource_id,
+                "resource_name": r.resource_name,
+                "region": r.region,
+                "title": f"Enable HA on prod Cloud SQL `{r.resource_name}`",
+                "why": ("Production database runs ZONAL — a zone outage takes the game offline "
+                        "until manual failover. REGIONAL HA gives synchronous standby in a second zone."),
+                "architectural_change": (
+                    "Promote to REGIONAL availability: `gcloud sql instances patch "
+                    f"{r.resource_name} --availability-type=REGIONAL`. "
+                    "Alternatively, move read-heavy workloads to a read replica and keep primary regional."),
+                "rto_rpo_impact": "RTO: minutes → seconds. RPO: <1s sync replication.",
+                "cost_delta_annual": round(cost_delta, 2),
+            })
+            summary["ha_gaps"] += 1
+            summary["estimated_cost_add_annual"] += cost_delta
+
+    # ── Prod Cloud SQL without PITR or short backup retention ────────────────
+    for r in _sql_instances():
+        meta = _meta(r)
+        if _env(r) != "prod":
+            continue
+        backup_days = int(meta.get("backupRetentionDays", 7) or 7)
+        pitr = bool(meta.get("pointInTimeRecoveryEnabled"))
+        storage_cost = float(meta.get("storageMonthlyCost", 0) or 0)
+        issues = []
+        cost_delta = 0
+        if not pitr:
+            issues.append("no PITR")
+            cost_delta += storage_cost * 0.15 * 12  # PITR adds ~15%
+        if backup_days < 14:
+            issues.append(f"backup retention only {backup_days}d")
+            cost_delta += storage_cost * 0.05 * 12
+        if issues:
+            findings.append({
+                "area": "database_backup",
+                "severity": "medium",
+                "resource_id": r.resource_id,
+                "resource_name": r.resource_name,
+                "region": r.region,
+                "title": f"Harden recovery posture on `{r.resource_name}` ({', '.join(issues)})",
+                "why": ("Limited backup/PITR window means ransomware or accidental-DROP "
+                        "incidents become unrecoverable once they age out."),
+                "architectural_change": (
+                    "Enable PITR and extend backup retention to 14-30 days. "
+                    "For critical tables, export daily snapshots to a separate project."),
+                "rto_rpo_impact": "RPO: hours → <5 min (PITR). Longer backups raise max recovery horizon.",
+                "cost_delta_annual": round(cost_delta, 2),
+            })
+            summary["backup_gaps"] += 1
+            summary["estimated_cost_add_annual"] += cost_delta
+
+    # ── GKE prod clusters on zonal control plane ─────────────────────────────
+    for r in _gke_clusters():
+        meta = _meta(r)
+        if _env(r) != "prod":
+            continue
+        if meta.get("locationType") == "ZONAL":
+            cost_delta = 73 * 12  # regional CP adds ~$73/mo
+            findings.append({
+                "area": "gke_ha",
+                "severity": "high",
+                "resource_id": r.resource_id,
+                "resource_name": r.resource_name,
+                "region": r.region,
+                "title": f"Move prod cluster `{r.resource_name}` to a regional control plane",
+                "why": ("Zonal control plane fails if its zone goes down — kubectl/API stops, "
+                        "new pods cannot schedule, autoscaler cannot react."),
+                "architectural_change": (
+                    "Create regional control plane (nodes stay multi-zonal): "
+                    "`gcloud container clusters create ... --region=<REGION>` with the same node pools. "
+                    "Migrate workloads via Anthos Config Sync or a blue/green cluster swap."),
+                "rto_rpo_impact": "Control-plane RTO: minutes (zone outage) → 0 (regional).",
+                "cost_delta_annual": round(cost_delta, 2),
+            })
+            summary["ha_gaps"] += 1
+            summary["estimated_cost_add_annual"] += cost_delta
+
+    # ── GKE node pools without autoscaling (capacity at peak) ────────────────
+    for r in _gke_nodepools():
+        meta = _meta(r)
+        if _env(r) != "prod":
+            continue
+        if meta.get("autoscalingEnabled"):
+            continue
+        nodes = int(meta.get("currentNodeCount", 0) or 0)
+        monthly = float(meta.get("monthlyCost", 0) or 0)
+        if nodes < 3:
+            continue
+        # Autoscaling adds capacity headroom for peak events — modelled as +15% burst reserve
+        cost_delta = monthly * 0.15 * 12
+        findings.append({
+            "area": "gke_capacity",
+            "severity": "medium",
+            "resource_id": r.resource_id,
+            "resource_name": r.resource_name,
+            "region": r.region,
+            "title": f"Enable autoscaler on node pool `{r.resource_name}` (capacity safety)",
+            "why": ("Fixed-size pool has no burst headroom. Launch-day traffic or "
+                    "a viral event evicts pods when the pool saturates."),
+            "architectural_change": (
+                f"`gcloud container clusters update <cluster> --enable-autoscaling "
+                f"--min-nodes={nodes} --max-nodes={int(nodes * 1.5)} --node-pool=<pool>` "
+                "— set min = current to preserve floor capacity."),
+            "rto_rpo_impact": "Reduces launch-day saturation risk.",
+            "cost_delta_annual": round(cost_delta, 2),
+        })
+        summary["ha_gaps"] += 1
+        summary["estimated_cost_add_annual"] += cost_delta
+
+    # ── Memorystore Redis Basic tier in prod (no replication) ────────────────
+    for r in _redis_instances():
+        meta = _meta(r)
+        if _env(r) != "prod":
+            continue
+        tier = meta.get("tier", "BASIC")
+        role = _tags(r).get("role", "")
+        monthly = float(meta.get("monthlyCost", 0) or 0)
+        if tier == "BASIC" and role in ("session", "auth", "leaderboard"):
+            cost_delta = monthly * 0.9 * 12  # STANDARD_HA ~ 1.8× of BASIC
+            findings.append({
+                "area": "cache_ha",
+                "severity": "high",
+                "resource_id": r.resource_id,
+                "resource_name": r.resource_name,
+                "region": r.region,
+                "title": f"Upgrade Redis `{r.resource_name}` (role={role}) to STANDARD_HA",
+                "why": (f"`{role}` cache on BASIC tier loses all state on a zone failure — "
+                        "player sessions drop, leaderboards reset."),
+                "architectural_change": (
+                    "Recreate as STANDARD_HA with read replicas. Warm the new instance with a "
+                    "dual-write window before cutover."),
+                "rto_rpo_impact": "RTO on zone failure: manual → automatic <30s.",
+                "cost_delta_annual": round(cost_delta, 2),
+            })
+            summary["ha_gaps"] += 1
+            summary["estimated_cost_add_annual"] += cost_delta
+
+    # ── Single-region load balancers for player-facing services ──────────────
+    regions_per_service: dict = {}
+    for r in _load_balancers():
+        meta = _meta(r)
+        service = _tags(r).get("service") or _tags(r).get("game") or "unknown"
+        regions_per_service.setdefault(service, set()).add(r.region)
+    for service, regions in regions_per_service.items():
+        if len(regions) == 1 and service != "unknown":
+            # Adding a DR region roughly doubles LB + inter-region replication cost
+            findings.append({
+                "area": "network_multiregion",
+                "severity": "medium",
+                "resource_id": None,
+                "resource_name": service,
+                "region": next(iter(regions)),
+                "title": f"Service `{service}` has no multi-region failover",
+                "why": ("All traffic terminates in a single region. A regional outage takes the "
+                        "service fully offline — no DNS-based failover path exists."),
+                "architectural_change": (
+                    "Stand up a warm-standby stack in a second region fronted by a Global HTTP(S) "
+                    "Load Balancer with weighted URL maps. Cross-region Cloud SQL read replica "
+                    "+ Memorystore replication for state."),
+                "rto_rpo_impact": "Region outage RTO: hours → minutes (with warm standby).",
+                "cost_delta_annual": 0.0,  # varies — engineer judgement
+            })
+            summary["multiregion_gaps"] += 1
+
+    # ── Buckets with no versioning on player-save data ───────────────────────
+    for r in _buckets():
+        meta = _meta(r)
+        purpose = _tags(r).get("purpose") or ""
+        if purpose not in ("player-saves", "game-state", "user-content"):
+            continue
+        if meta.get("versioningEnabled"):
+            continue
+        monthly = float(meta.get("monthlyCost", 0) or 0)
+        cost_delta = monthly * 0.20 * 12  # versioning typically +15-25%
+        findings.append({
+            "area": "storage_versioning",
+            "severity": "medium",
+            "resource_id": r.resource_id,
+            "resource_name": r.resource_name,
+            "region": r.region,
+            "title": f"Enable object versioning on bucket `{r.resource_name}`",
+            "why": ("Player-save / user-content buckets without versioning can't recover from "
+                    "accidental overwrites or ransomware."),
+            "architectural_change": (
+                f"`gsutil versioning set on gs://{r.resource_name}` + lifecycle rule to expire "
+                "noncurrent versions after 30-60 days."),
+            "rto_rpo_impact": "Object-level RPO: none → last write.",
+            "cost_delta_annual": round(cost_delta, 2),
+        })
+        summary["single_point_of_failure"] += 1
+        summary["estimated_cost_add_annual"] += cost_delta
+
+    # Severity sort: high first, then medium
+    sev_order = {"high": 0, "medium": 1, "low": 2}
+    findings.sort(key=lambda f: (sev_order.get(f["severity"], 9), -f["cost_delta_annual"]))
+
+    by_area: dict = {}
+    for f in findings:
+        by_area.setdefault(f["area"], []).append(f)
+
+    summary["estimated_cost_add_annual"] = round(summary["estimated_cost_add_annual"], 2)
+    summary["total_findings"] = len(findings)
+
+    return jsonify({
+        "summary": summary,
+        "findings": findings,
+        "by_area": by_area,
+    })
+
+
+@techlead_bp.get("/techlead/optimization")
+def techlead_optimization():
+    """Optimization Opportunities — architectural cost reductions.
+
+    Goes beyond per-resource right-sizing: consolidation, region co-location,
+    tier migration, workload repatriation. Pulls CCOA recs and regroups them
+    under architectural themes so the Engineering Lead can prioritise the
+    work-packages that move the needle most.
+    """
+    # Fetch open CCOA recs — re-group under architectural themes
+    recs = (
+        Recommendation.query
+        .filter_by(client_id=CLIENT_ID, agent_source="CCOA", status="new")
+        .all()
+    )
+
+    # Theme buckets — what a human architect would group them into
+    THEMES = {
+        "consolidate_and_shutdown": {
+            "label": "Consolidate & retire idle infrastructure",
+            "description": (
+                "Completely unused LBs, detached disks, idle Memcached clusters, and terminated VMs "
+                "are the cleanest savings: no workload impact, no reliability regression."),
+            "match_categories": {"network_optimization"},
+            "match_subcategories": {"idle_lb", "unused_ip", "orphan_disk", "shutdown"},
+            "recs": [], "total_savings": 0.0,
+        },
+        "rightsize_and_autoscale": {
+            "label": "Right-size & enable autoscaling",
+            "description": (
+                "Scale fleets closer to real demand. Lower risk than tier migration — "
+                "nodes/instances shrink in place. Autoscaling adds burst headroom for free."),
+            "match_categories": {"managed_scaling", "instance_optimization"},
+            "match_subcategories": {"gke_pool", "autoscale", "resize", "sql_scaling", "cache_scaling"},
+            "recs": [], "total_savings": 0.0,
+        },
+        "tier_and_commitment": {
+            "label": "Storage tiers & committed-use discounts",
+            "description": (
+                "Move cold data to Nearline/Coldline/Archive, add partition expiration, "
+                "buy CUDs for workloads that already run 24/7. Requires finance alignment "
+                "but no architectural change."),
+            "match_categories": {"storage_management", "commitment"},
+            "match_subcategories": {"bucket_tier", "lifecycle", "snapshot_retention",
+                                     "object_versioning", "compute_cud", "sql_commit",
+                                     "bigquery_slots"},
+            "recs": [], "total_savings": 0.0,
+        },
+        "schedule_and_automate": {
+            "label": "Schedule non-prod & automate off-hours",
+            "description": (
+                "Dev / staging environments running 24/7 are the biggest quiet waste. "
+                "Scheduled shutdown nights + weekends reduces non-prod spend by ~60%."),
+            "match_categories": {"automation"},
+            "match_subcategories": {"non_prod_pause", "off_hours_shutdown"},
+            "recs": [], "total_savings": 0.0,
+        },
+        "architectural_rearrangement": {
+            "label": "Architectural rearrangement",
+            "description": (
+                "Structural changes: Spot for stateless services, GKE Autopilot for small non-prod, "
+                "CDN in front of high-egress backends, VPN → Interconnect for steady cross-cloud traffic. "
+                "These need design review but unlock 20-30% on specific workloads."),
+            "match_categories": set(),
+            "match_subcategories": {"spot", "gpu", "iops", "upgrade", "gke_control_plane",
+                                     "egress_consolidation", "cdn_gap", "nat_rightsize",
+                                     "vpn_interconnect"},
+            "recs": [], "total_savings": 0.0,
+        },
+    }
+
+    def _theme_for(rec):
+        sc = rec.subcategory or ""
+        cat = rec.category or ""
+        for name, theme in THEMES.items():
+            if sc in theme["match_subcategories"]:
+                return name
+            if cat in theme["match_categories"]:
+                return name
+        return "architectural_rearrangement"
+
+    for r in recs:
+        theme = _theme_for(r)
+        THEMES[theme]["recs"].append({
+            "rec_id": r.rec_id,
+            "title": r.title,
+            "severity": r.severity,
+            "category": r.category,
+            "subcategory": r.subcategory,
+            "resource_id": r.resource_id,
+            "annual_savings": float(r.potential_savings or 0),
+            "description": (r.description_md or "")[:300],
+        })
+        THEMES[theme]["total_savings"] += float(r.potential_savings or 0)
+
+    # Trim per theme to top 20 by savings
+    themes_out = []
+    total_savings = 0.0
+    total_recs = 0
+    for name, t in THEMES.items():
+        t["recs"].sort(key=lambda x: -x["annual_savings"])
+        total_savings += t["total_savings"]
+        total_recs += len(t["recs"])
+        themes_out.append({
+            "key": name,
+            "label": t["label"],
+            "description": t["description"],
+            "total_savings_annual": round(t["total_savings"], 2),
+            "count": len(t["recs"]),
+            "top_recs": t["recs"][:20],
+        })
+    themes_out.sort(key=lambda x: -x["total_savings_annual"])
+
+    # Compute annual spend baseline and savings%
+    from sqlalchemy import func, text
+    annual_spend = float(
+        db.session.query(func.coalesce(func.sum(BillingData.total_cost), 0))
+        .filter(
+            BillingData.client_id == CLIENT_ID,
+            BillingData.date_day >= text("CURRENT_DATE - INTERVAL '365 days'"),
+        )
+        .scalar() or 0
+    )
+    savings_pct = round((total_savings / annual_spend * 100), 1) if annual_spend > 0 else 0.0
+
+    return jsonify({
+        "summary": {
+            "total_annual_savings": round(total_savings, 2),
+            "total_recommendations": total_recs,
+            "annual_spend_baseline": round(annual_spend, 2),
+            "savings_pct_of_spend": savings_pct,
+        },
+        "themes": themes_out,
     })

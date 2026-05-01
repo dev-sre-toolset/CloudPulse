@@ -116,15 +116,17 @@ def check_bq_slot_reservations(agent):
         if pricing == "on-demand":
             q = meta.get("queryMonthlyCost", 0)
             if q > 2000:
-                # 500 slots cost ~$14.6k/mo flat-rate vs $q on-demand
-                savings_monthly = max(0, q - min(q * 0.6, 14600 * (q / 20000)))
+                # Realistic flat-rate savings on predictable workloads: ~25%.
+                # Negotiated enterprise commitments rarely beat 30-35%.
+                savings_monthly = q * 0.25
                 add_rec(
                     agent, resource=r,
                     category="managed_scaling", subcategory="bigquery_slots",
                     severity="medium" if q > 5000 else "low", persona="techlead",
                     title=f"Move {r.resource_name} to BigQuery flat-rate reservation",
                     description=(f"Dataset **{r.resource_name}** spends ${q:.0f}/mo on on-demand "
-                                 "BigQuery queries. A flat-rate reservation can cap this cost."),
+                                 "BigQuery queries. A flat-rate reservation typically caps this at "
+                                 "~75% of current spend for predictable workloads."),
                     steps=[
                         "Size reservation via BigQuery slot estimator",
                         "Buy a monthly or annual commitment for predictable spend",
@@ -135,8 +137,10 @@ def check_bq_slot_reservations(agent):
             util = meta.get("avgSlotUtilization", 100)
             slot_commit = meta.get("slotCommitment", 0)
             if util < 35 and slot_commit > 100:
-                # Reduce commit by half
-                savings_monthly = (slot_commit * 0.5) * 0.04 * 730 / 100
+                # Reduce commit by half → save ~50% of the slot-cost portion of monthlyCost,
+                # but cap at realistic 30% of the dataset's monthly cost overall.
+                monthly_cost = meta.get("monthlyCost", 0) or 0
+                savings_monthly = min(monthly_cost * 0.30, slot_commit * 0.04 * 730 / 100 * 0.5)
                 add_rec(
                     agent, resource=r,
                     category="managed_scaling", subcategory="bigquery_slots",

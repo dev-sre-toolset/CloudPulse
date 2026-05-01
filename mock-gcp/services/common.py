@@ -11,8 +11,8 @@ ZONES = {
     "us-central1": ["us-central1-a", "us-central1-b", "us-central1-c"],
 }
 
-PROJECT_ID = "nexgen-studios-prod"
-BILLING_ACCOUNT = "01A2B3-NEXGEN"
+PROJECT_ID = "scaletech-prod"
+BILLING_ACCOUNT = "01A2B3-SCALETECH"
 
 
 def game_slug(title: str) -> str:

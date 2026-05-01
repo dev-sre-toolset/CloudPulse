@@ -22,9 +22,9 @@ CREATE TABLE IF NOT EXISTS clients (
 INSERT INTO clients (client_id, client_name, cloud_provider, gcp_project_id, onboard_status)
 VALUES (
     '00000000-0000-0000-0000-000000000001',
-    'CloudPulse',
+    'ScaleTech',
     'GCP',
-    'nexgen-studios-prod',
+    'scaletech-prod',
     'active'
 ) ON CONFLICT DO NOTHING;
 
