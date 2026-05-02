@@ -111,7 +111,7 @@ def reject_user(user_id):
     return jsonify({"success": True})
 
 
-# ── Update active user (roles, name, status) ──────────────────────────────────
+# ── Update active user (roles, name, status, admin flag) ─────────────────────
 
 @users_bp.put("/<user_id>")
 @jwt_required()
@@ -121,19 +121,40 @@ def update_user(user_id):
     claims = get_jwt()
     user = User.query.filter_by(user_id=user_id, client_id=claims["client_id"]).first_or_404()
 
+    # Disallow an admin from demoting themselves — avoids an empty-admin org.
+    is_self = (user.user_id == claims.get("sub") or user.user_id == claims.get("identity"))
+
     data = request.get_json(silent=True) or {}
 
-    # Update assignable roles
+    # ── Dashboard roles (executive / techlead / devops) ──────────────────
+    # Admin is a separate axis (lives on user.role) and is handled below.
     if "roles" in data:
         roles = [r for r in data["roles"] if r in _VALID_ROLES]
         user.roles_json = roles
-        if roles:
+        # Only overwrite user.role from roles_json if the user is NOT already
+        # an admin — admin status is orthogonal and set via `role`/`is_admin`.
+        if roles and user.role != "admin":
             user.role = _lowest_role(roles)
 
-    # Legacy single-role update (keep backward compat)
-    if "role" in data and data["role"] in ("admin", *_VALID_ROLES):
-        user.role = data["role"]
+    # ── Admin promotion / demotion ───────────────────────────────────────
+    # Accept either `is_admin: bool` (preferred) or `role: 'admin' | <ui role>`
+    # for backward compat.
+    promote = None  # True = make admin, False = revoke admin, None = no change
+    if "is_admin" in data:
+        promote = bool(data["is_admin"])
+    elif "role" in data and data["role"] in ("admin", *_VALID_ROLES):
+        promote = (data["role"] == "admin")
 
+    if promote is True:
+        user.role = "admin"
+    elif promote is False:
+        if is_self:
+            return jsonify({"error": "You cannot revoke your own admin access"}), 400
+        # Demote to the lowest dashboard role they already have, or 'devops'.
+        fallback = _lowest_role(user.roles_json or [])
+        user.role = fallback
+
+    # ── Activation + profile fields ──────────────────────────────────────
     if "is_active" in data:
         active = bool(data["is_active"])
         user.is_active = active

@@ -31,6 +31,10 @@ def seed_demo_users(db, User, Client):
                 is_active=True,
             )
             db.session.add(user)
+    # Mark the tenant as "setup_complete" so /register stops treating new
+    # signups as the first-ever user (which would grant them admin).
+    if client.onboard_status != "setup_complete":
+        client.onboard_status = "setup_complete"
     try:
         db.session.commit()
     except Exception:

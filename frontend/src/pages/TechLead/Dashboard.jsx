@@ -65,7 +65,7 @@ export default function TechLeadDashboard() {
     queryFn:  () => techleadApi.getDashboard().then((r) => r.data),
   })
 
-  if (isLoading) return <LoadingSpinner text="Loading tech lead data…" />
+  if (isLoading) return <LoadingSpinner text="Loading engineering lead data…" />
   if (error)     return <div className="text-red-400 p-4">Error: {error.message}</div>
 
   const { reliability_score, compliance_trend_data, security_alerts,

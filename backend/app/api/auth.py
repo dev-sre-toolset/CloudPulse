@@ -89,23 +89,38 @@ def register():
     """
     First call: creates the org + admin user → immediate login.
     Subsequent calls: creates a pending user → waits for admin approval.
+
+    The applicant may pick a `requested_role` (executive / techlead / devops)
+    so the admin knows what access to grant on approval. `admin` cannot be
+    self-requested — existing admins must grant it explicitly.
     """
     data         = request.get_json(silent=True) or {}
     app_name     = (data.get("app_name") or data.get("company_name") or "CloudPulse").strip()
     full_name    = (data.get("full_name") or "").strip()
     email        = (data.get("email") or "").strip().lower()
     password     = data.get("password", "")
+    requested_role = (data.get("requested_role") or "").strip().lower()
 
     if not all([full_name, email, password]):
         return jsonify({"error": "full_name, email and password are required"}), 400
     if len(password) < 8:
         return jsonify({"error": "Password must be at least 8 characters"}), 400
+    if requested_role and requested_role not in ("executive", "techlead", "devops"):
+        return jsonify({"error": "requested_role must be executive, techlead or devops"}), 400
     if User.query.filter_by(email=email).first():
         return jsonify({"error": "Email already registered"}), 409
 
     # ── First user: setup not yet done by a real user ─────────────────────────
     client = db.session.get(Client, CLIENT_ID)
-    is_first = client is None or client.onboard_status != "setup_complete"
+    # Belt-and-braces: only treat this as first-run if BOTH the tenant flag
+    # says so AND there is no existing admin. Prevents brand-new signups from
+    # silently promoting themselves when the demo seed has already created
+    # admin@scaletech.xyz but didn't flip onboard_status.
+    existing_admin = User.query.filter_by(client_id=CLIENT_ID, role="admin").first()
+    is_first = (
+        (client is None or client.onboard_status != "setup_complete")
+        and existing_admin is None
+    )
 
     if is_first:
         if not client:
@@ -138,14 +153,15 @@ def register():
             "status": "active",
         }), 201
 
-    # ── Subsequent users: pending approval ────────────────────────────────────
+    # ── Subsequent users: pending approval, with applicant-picked role hint ──
+    pending_role = requested_role or "devops"
     user = User(
         client_id=CLIENT_ID,
         email=email,
         password_hash=_hash_password(password),
         full_name=full_name,
-        role="devops",          # placeholder until admin assigns
-        roles_json=[],
+        role=pending_role,                # displayed as the requested role
+        roles_json=[pending_role],        # pre-populates the admin approval UI
         status="pending",
         is_active=False,
     )
@@ -153,6 +169,7 @@ def register():
     db.session.commit()
     return jsonify({
         "status": "pending",
+        "requested_role": pending_role,
         "message": "Your account is awaiting admin approval. You'll be able to log in once approved.",
     }), 202
 

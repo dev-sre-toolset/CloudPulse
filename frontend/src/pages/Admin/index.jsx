@@ -94,7 +94,11 @@ function InviteModal({ onClose, onInvited }) {
 
 // ── Pending approval card ─────────────────────────────────────────────────────
 function PendingCard({ user }) {
-  const [selectedRoles, setSelectedRoles] = useState(['devops'])
+  // The applicant picks a role at registration which lands in `user.roles`.
+  // Pre-select it so the admin just clicks Approve unless they disagree.
+  const requestedRoles = user.roles?.length ? user.roles : [user.role].filter((r) => ALL_ROLES.includes(r))
+  const defaultRoles   = requestedRoles.length ? requestedRoles : ['devops']
+  const [selectedRoles, setSelectedRoles] = useState(defaultRoles)
   const qc = useQueryClient()
 
   const approveMut = useMutation({
@@ -108,6 +112,8 @@ function PendingCard({ user }) {
   const toggle = (role) =>
     setSelectedRoles((prev) => prev.includes(role) ? prev.filter((r) => r !== role) : [...prev, role])
 
+  const requestedLabel = requestedRoles.map((r) => ROLE_LABELS[r] || r).join(', ')
+
   return (
     <div className="bg-surface-card border border-amber-800/30 rounded-xl p-4 space-y-3">
       <div className="flex items-start justify-between gap-3">
@@ -118,6 +124,13 @@ function PendingCard({ user }) {
         </div>
         <span className="text-xs bg-amber-500/10 text-amber-400 border border-amber-500/20 px-2 py-0.5 rounded-full shrink-0">Pending</span>
       </div>
+
+      {requestedLabel && (
+        <div className="bg-surface rounded-lg px-3 py-2 border border-surface-border">
+          <p className="text-[11px] uppercase tracking-wide text-gray-500">Requested role</p>
+          <p className="text-xs text-brand-light font-medium mt-0.5">{requestedLabel}</p>
+        </div>
+      )}
 
       <div>
         <p className="text-xs text-gray-500 mb-2">Assign roles:</p>
@@ -259,17 +272,18 @@ export default function AdminPage() {
                 </tr>
               </thead>
               <tbody className="divide-y divide-surface-border">
-                {users.map((u) => (
+                {users.map((u) => {
+                  const isSelf    = u.user_id === currentUser?.user_id
+                  const isEditing = editingUser === u.user_id
+                  return (
                   <tr key={u.user_id} className="hover:bg-surface-hover transition-colors">
                     <td className="py-3 pr-4 text-white font-medium">
                       {u.full_name}
-                      {u.user_id === currentUser?.user_id && <span className="ml-2 text-gray-600">(you)</span>}
+                      {isSelf && <span className="ml-2 text-gray-600">(you)</span>}
                     </td>
                     <td className="py-3 pr-4 text-gray-400">{u.email}</td>
                     <td className="py-3 pr-4">
-                      {u.is_admin ? (
-                        <span className={`px-2 py-0.5 rounded-full text-xs font-medium ${ROLE_COLORS.admin}`}>admin</span>
-                      ) : editingUser === u.user_id ? (
+                      {isEditing ? (
                         <div className="flex gap-1 flex-wrap">
                           {ALL_ROLES.map((role) => (
                             <button key={role} onClick={() => toggleEdit(role)}
@@ -284,7 +298,10 @@ export default function AdminPage() {
                         </div>
                       ) : (
                         <div className="flex gap-1 flex-wrap">
-                          {(u.roles?.length ? u.roles : [u.role]).map((r) => (
+                          {u.is_admin && (
+                            <span className={`px-2 py-0.5 rounded-full text-xs font-medium ${ROLE_COLORS.admin}`}>admin</span>
+                          )}
+                          {(u.roles?.length ? u.roles : (u.is_admin ? [] : [u.role])).map((r) => (
                             <span key={r} className={`px-2 py-0.5 rounded-full text-xs font-medium ${ROLE_COLORS[r] || ''}`}>{r}</span>
                           ))}
                         </div>
@@ -297,18 +314,36 @@ export default function AdminPage() {
                     </td>
                     <td className="py-3 pr-4 text-gray-500">{u.last_login ? new Date(u.last_login).toLocaleDateString() : 'Never'}</td>
                     <td className="py-3">
-                      {u.user_id !== currentUser?.user_id && !u.is_admin && (
-                        <div className="flex items-center gap-2">
-                          {editingUser === u.user_id ? (
+                      {!isSelf && (
+                        <div className="flex items-center gap-3 flex-wrap">
+                          {isEditing ? (
                             <>
                               <button onClick={() => updateMut.mutate({ id: u.user_id, updates: { roles: editRoles } })}
-                                disabled={!editRoles.length}
-                                className="text-xs text-brand-light hover:underline disabled:opacity-40">Save</button>
+                                className="text-xs text-brand-light hover:underline">Save</button>
                               <button onClick={() => setEditingUser(null)} className="text-xs text-gray-500 hover:text-white">Cancel</button>
                             </>
                           ) : (
                             <>
                               <button onClick={() => startEdit(u)} className="text-xs text-gray-500 hover:text-brand-light transition-colors">Edit Roles</button>
+                              {u.is_admin ? (
+                                <button onClick={() => {
+                                  if (confirm(`Revoke admin access from ${u.full_name}?`)) {
+                                    updateMut.mutate({ id: u.user_id, updates: { is_admin: false } })
+                                  }
+                                }}
+                                  className="text-xs text-gray-500 hover:text-amber-400 transition-colors">
+                                  Revoke Admin
+                                </button>
+                              ) : (
+                                <button onClick={() => {
+                                  if (confirm(`Grant full admin access to ${u.full_name}? They'll be able to manage all users.`)) {
+                                    updateMut.mutate({ id: u.user_id, updates: { is_admin: true } })
+                                  }
+                                }}
+                                  className="text-xs text-gray-500 hover:text-purple-300 transition-colors">
+                                  Make Admin
+                                </button>
+                              )}
                               <button onClick={() => updateMut.mutate({ id: u.user_id, updates: { is_active: !u.is_active } })}
                                 className="text-xs text-gray-500 hover:text-amber-400 transition-colors">
                                 {u.is_active ? 'Deactivate' : 'Activate'}
@@ -319,7 +354,8 @@ export default function AdminPage() {
                       )}
                     </td>
                   </tr>
-                ))}
+                  )
+                })}
               </tbody>
             </table>
           </div>

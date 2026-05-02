@@ -4,10 +4,19 @@ import { Loader2, Eye, EyeOff, Clock } from 'lucide-react'
 import { authApi } from '../services/api'
 import useStore from '../store'
 
+// Self-signup is scoped to the three dashboard roles. `admin` must be granted
+// by an existing admin from the Admin panel — it's never self-selectable.
+const ROLE_OPTIONS = [
+  { value: 'devops',    label: 'DevOps Engineer',   blurb: 'Day-to-day infra operations, right-sizing, remediation.' },
+  { value: 'techlead',  label: 'Engineering Lead',  blurb: 'Architecture, reliability trade-offs, optimisation planning.' },
+  { value: 'executive', label: 'Executive',         blurb: 'Cost forecasts, savings strategy, board-level reporting.' },
+]
+
 export default function RegisterPage() {
   const [fullName,  setFullName]  = useState('')
   const [email,     setEmail]     = useState('')
   const [password,  setPassword]  = useState('')
+  const [role,      setRole]      = useState('devops')
   const [showPwd,   setShowPwd]   = useState(false)
   const [loading,   setLoading]   = useState(false)
   const [error,     setError]     = useState(null)
@@ -23,6 +32,7 @@ export default function RegisterPage() {
         full_name: fullName.trim(),
         email: email.trim().toLowerCase(),
         password,
+        requested_role: role,
       })
       setPending(true)
     } catch (err) {
@@ -39,6 +49,7 @@ export default function RegisterPage() {
   }
 
   if (pending) {
+    const chosen = ROLE_OPTIONS.find((r) => r.value === role)
     return (
       <div className="min-h-screen bg-surface flex items-center justify-center p-6">
         <div className="w-full max-w-md text-center">
@@ -54,6 +65,9 @@ export default function RegisterPage() {
             <p className="text-xs text-gray-500">Registered as</p>
             <p className="text-sm text-white font-medium">{fullName}</p>
             <p className="text-xs text-gray-400">{email}</p>
+            {chosen && (
+              <p className="text-xs text-brand-light pt-1">Requested role: {chosen.label}</p>
+            )}
           </div>
           <Link to="/login" className="text-brand-light text-sm hover:underline">
             ← Back to sign in
@@ -95,6 +109,21 @@ export default function RegisterPage() {
                 required
                 className="w-full bg-surface border border-surface-border rounded-lg px-3 py-2.5 text-sm text-white placeholder-gray-600 focus:outline-none focus:border-brand focus:ring-1 focus:ring-brand/30"
               />
+            </div>
+            <div>
+              <label className="block text-xs text-gray-400 mb-1.5">Your role</label>
+              <select
+                value={role}
+                onChange={(e) => setRole(e.target.value)}
+                className="w-full bg-surface border border-surface-border rounded-lg px-3 py-2.5 text-sm text-white focus:outline-none focus:border-brand focus:ring-1 focus:ring-brand/30"
+              >
+                {ROLE_OPTIONS.map((r) => (
+                  <option key={r.value} value={r.value}>{r.label}</option>
+                ))}
+              </select>
+              <p className="text-[11px] text-gray-500 mt-1.5">
+                {ROLE_OPTIONS.find((r) => r.value === role)?.blurb}
+              </p>
             </div>
             <div>
               <label className="block text-xs text-gray-400 mb-1.5">Password</label>
