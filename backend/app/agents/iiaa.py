@@ -47,18 +47,26 @@ _rpm_timestamps: list = []
 _daily_state      = {"date": "", "count": 0}
 
 
-def _rate_limit_ok() -> bool:
+def _rate_limit_ok(needed: int = 1) -> bool:
+    """Return True if at least `needed` more requests fit in the RPM/RPD budget.
+
+    The two-model pipeline typically fires 3 requests per user question
+    (stage1 lite + stage2 pro + stage3 lite), so callers can ask for
+    `needed=3` to short-circuit before starting.
+    """
     global _rpm_timestamps, _daily_state
     now   = time.monotonic()
     today = datetime.utcnow().date().isoformat()
     _rpm_timestamps = [t for t in _rpm_timestamps if now - t < 60]
-    if len(_rpm_timestamps) >= _RPM_LIMIT:
-        log.warning("IIAA: RPM limit reached (%d/min)", _RPM_LIMIT)
+    if len(_rpm_timestamps) + needed > _RPM_LIMIT:
+        log.warning("IIAA: RPM budget tight (have %d, need %d, limit %d)",
+                    len(_rpm_timestamps), needed, _RPM_LIMIT)
         return False
     if _daily_state["date"] != today:
         _daily_state = {"date": today, "count": 0}
-    if _daily_state["count"] >= _RPD_LIMIT:
-        log.warning("IIAA: RPD limit reached (%d/day)", _RPD_LIMIT)
+    if _daily_state["count"] + needed > _RPD_LIMIT:
+        log.warning("IIAA: RPD budget tight (have %d, need %d, limit %d)",
+                    _daily_state["count"], needed, _RPD_LIMIT)
         return False
     return True
 
@@ -152,6 +160,137 @@ _SYSTEM_PROMPTS = {
     "executive": _PROMPT_EXEC,
     "techlead":  _PROMPT_TECHLEAD,
     "devops":    _PROMPT_DEVOPS,
+}
+
+# ── Two-model pipeline prompts ────────────────────────────────────────────────
+# Stage 1 (LITE): cheap input parsing — pulls intent + refined wording out of
+# the raw user question so the expensive analyst model has a focused brief.
+# Stage 2 (PRO):  heavy analytical reasoning over the full infra snapshot —
+# returns structured JSON findings with exact figures. No prose formatting.
+# Stage 3 (LITE): role-appropriate final formatting. Takes only the findings +
+# the original question; no infra context needed — keeps flash-lite tokens low.
+
+_STAGE1_INTERPRET = """You are IIAA's input router. Parse a raw user question into a structured brief for a downstream analytical model. Output STRICT JSON — no prose, no markdown fences.
+
+User role: {role}
+User question: {query}
+
+Output schema:
+{{
+  "refined_query": "<question rephrased with precise GCP / infrastructure terminology, abbreviations expanded>",
+  "intent": "cost_analysis | security | rightsizing | forecasting | reliability | architecture | general",
+  "focus_areas": ["compute" | "kubernetes" | "database" | "cache" | "storage" | "network" | "billing" | "security"],
+  "clarifying_questions": ["<specific, context-aware question>", ...],
+  "assumptions": ["<assumption you are making to answer>", ...],
+  "is_trivial": false
+}}
+
+Rules:
+- `clarifying_questions`: list 1-3 questions if the query is ambiguous, otherwise [].
+- `assumptions`: list up to 2 assumptions if needed, otherwise [].
+- `is_trivial`: true only if the question can be answered from a single metric (e.g. "what is MTD spend") without analysis.
+- Never fabricate resource names or numbers — you don't see the infra data.
+"""
+
+_STAGE2_ANALYSE_EXEC = """You are IIAA's analytical engine for ScaleTech on GCP, answering on behalf of a C-level executive.
+
+Scope boundaries: business impact (cost, risk, time-to-fix). Do not produce CLI / Terraform. Enterprise savings ceiling ≈ 30-40% per lever — don't quote unrealistic numbers.
+
+Use ONLY figures, resource names, and metrics that appear in INFRASTRUCTURE CONTEXT. Do not invent data.
+
+Given a refined question, intent, and focus areas, produce findings as STRICT JSON (no prose, no markdown fences):
+
+{{
+  "key_findings": ["<finding with specific exact figures from context>", ...],
+  "supporting_metrics": {{"<metric>": "<value>", ...}},
+  "caveats": ["<uncertainty or data gap>", ...],
+  "recommendations": ["<specific business action>", ...]
+}}
+"""
+
+_STAGE2_ANALYSE_TECHLEAD = """You are IIAA's analytical engine for ScaleTech on GCP, answering on behalf of an Engineering Lead.
+
+Scope: architecture, reliability, SRE, cost trade-offs. Cover BOTH reliability and cost when both are relevant, and call out when they pull in opposite directions. Enterprise savings ceiling ≈ 30-40% per lever.
+
+Use ONLY figures, resource names, machine types, CIS check IDs, and metrics that appear in INFRASTRUCTURE CONTEXT. Do not invent data.
+
+Given a refined question, intent, and focus areas, produce findings as STRICT JSON (no prose, no markdown fences):
+
+{{
+  "key_findings": ["<finding with specific exact figures from context>", ...],
+  "supporting_metrics": {{"<metric>": "<value>", ...}},
+  "tradeoffs": ["<reliability vs cost trade-off, with numbers>", ...],
+  "caveats": ["<uncertainty or data gap>", ...],
+  "recommendations": ["<specific architectural action>", ...]
+}}
+"""
+
+_STAGE2_ANALYSE_DEVOPS = """You are IIAA's analytical engine for ScaleTech on GCP, answering on behalf of a DevOps Engineer.
+
+Scope boundaries (strict):
+- You MAY discuss per-resource savings opportunities.
+- You must NOT disclose org-level spend, total billing, or cross-team cost comparisons.
+
+Use ONLY exact resource names, check IDs, machine types, and metrics from INFRASTRUCTURE CONTEXT.
+
+Given a refined question, intent, and focus areas, produce findings as STRICT JSON (no prose, no markdown fences):
+
+{{
+  "key_findings": ["<finding with resource names + figures>", ...],
+  "supporting_metrics": {{"<metric>": "<value>", ...}},
+  "affected_resources": ["<resource_name>", ...],
+  "caveats": ["<uncertainty or data gap>", ...],
+  "recommendations": ["<specific remediation — commands only if the original question asked for them>", ...]
+}}
+"""
+
+_STAGE2_PROMPTS = {
+    "executive": _STAGE2_ANALYSE_EXEC,
+    "techlead":  _STAGE2_ANALYSE_TECHLEAD,
+    "devops":    _STAGE2_ANALYSE_DEVOPS,
+}
+
+_STAGE3_FORMAT = """You are IIAA's response writer. Turn analytical findings into a professional, role-appropriate reply.
+
+User role: {role_label}
+Original user question: {original_query}
+
+Input-router brief (may contain clarifying questions and assumptions):
+{brief_json}
+
+Analytical findings (authoritative — do not contradict them, do not invent new numbers):
+{findings_json}
+
+Write the final response using EXACTLY this markdown structure — three sections, all required, in this order:
+
+**Understanding**
+One short line (≤ 25 words) restating the question in your own words, or stating the assumption you are working with if the question is ambiguous.
+
+**Clarifying Questions**
+Numbered list of the clarifying questions from the input-router brief. If the brief has none, write: `None — the question is unambiguous.`
+
+**Answer**
+At least 2-3 lines of substance. Pull the exact figures and resource names from the analytical findings. Use:
+- Bullet lists or compact tables when listing >2 items
+- Bold (**) for key figures (savings, counts, severity)
+- A one-line trade-off / risk note when relevant
+
+Role tone rules (applies only to the Answer section):
+{role_tone}
+
+Never collapse the three sections into one paragraph. Never add a fourth section. Never quote figures that are not present in the analytical findings.
+"""
+
+_STAGE3_ROLE_TONE = {
+    "executive": "- Business-first tone. Translate technical findings into cost / risk / time-to-fix. Do NOT include CLI, gcloud, or Terraform commands.",
+    "techlead":  "- Architectural + SRE tone. Cover reliability AND cost where both apply, and note when they pull opposite ways. Include CLI only if the original question explicitly asked for commands.",
+    "devops":    "- Technical, copy-pasteable tone. Commands are welcome when the question asks 'how' / 'fix'. One line reminding to stage-validate before prod is enough. Never mention org-wide spend.",
+}
+
+_ROLE_LABELS = {
+    "executive": "C-level Executive (CFO / CTO)",
+    "techlead":  "Engineering Lead",
+    "devops":    "DevOps Engineer",
 }
 
 _gemini_client = None
@@ -543,7 +682,7 @@ class IIAAAgent:
                 log.warning("IIAA: RPD/RPM budget tight, skipping cache creation for role=%s", role)
                 continue
 
-            system_prompt   = _SYSTEM_PROMPTS[role]
+            system_prompt   = _STAGE2_PROMPTS[role]
             system_content  = (
                 f"{system_prompt}\n\n"
                 f"INFRASTRUCTURE CONTEXT (live data as of {datetime.utcnow().strftime('%Y-%m-%d %H:%M')} UTC):\n"
@@ -562,8 +701,10 @@ class IIAAAgent:
 
             try:
                 _record_request()
+                # Cache against the PRO model — stage 2 is the only call that
+                # consumes the ~30 KB infrastructure snapshot.
                 cache = genai.caching.CachedContent.create(
-                    model=f"models/{Config.GEMINI_MODEL}",
+                    model=f"models/{Config.GEMINI_MODEL_PRO}",
                     display_name=f"cco-{role}-{self.client_id[:8]}",
                     system_instruction=system_content,
                     ttl=timedelta(seconds=CACHE_TTL_SECONDS),
@@ -612,107 +753,233 @@ class IIAAAgent:
         return response, data
 
     def _ask_gemini(self, query: str, persona: str) -> str | None:
+        """Two-model pipeline:
+
+        Stage 1 (flash-lite)  — input parsing: raw question → structured brief
+        Stage 2 (pro)         — heavy analysis over full infra context → JSON findings
+        Stage 3 (flash-lite)  — role-appropriate markdown formatting
+
+        Rationale: flash-lite is cheap and latency-low for short I/O work;
+        gemini-2.5-pro is reserved for the one call that actually needs the
+        30KB infrastructure snapshot. Cached responses bypass all three stages.
+        """
         genai = _get_gemini_client()
         if not genai:
             return None
 
         redis = get_redis()
 
-        # ── 1. Response cache — free hit, costs 0 RPD ─────────────────────
-        q_hash    = hashlib.md5(f"{persona}:{query.lower().strip()}".encode()).hexdigest()[:16]
-        resp_key  = REDIS_KEY_RESPONSE.format(self.client_id, persona, q_hash)
-        cached    = redis.get(resp_key)
+        # ── 1. Response cache — free hit, costs 0 RPD across all stages ──
+        q_hash   = hashlib.md5(f"{persona}:{query.lower().strip()}".encode()).hexdigest()[:16]
+        resp_key = REDIS_KEY_RESPONSE.format(self.client_id, persona, q_hash)
+        cached   = redis.get(resp_key)
         if cached:
             log.info("IIAA: response cache hit (persona=%s)", persona)
             return cached
 
-        # ── 2. Proactive rate limit guard ─────────────────────────────────
-        if not _rate_limit_ok():
+        # ── 2. Proactive rate-limit guard (3 stages → need ≥3 RPM budget) ─
+        if not _rate_limit_ok(needed=3):
             return (
-                "⚠️ The AI assistant is temporarily rate-limited "
-                "(Gemini 2.5 Flash free tier: 5 RPM / 20 RPD). "
+                "⚠️ The AI assistant is temporarily rate-limited. "
                 "Please wait ~60 seconds and try again."
             )
 
-        # ── 3. Resolve model — prefer Gemini cache, fall back to inline ───
+        # ── Stage 1: flash-lite input parsing ─────────────────────────────
+        brief = self._stage1_interpret(query, persona)
+        if brief is None:
+            log.info("IIAA: stage 1 failed; falling back to inline single-call mode")
+            return self._single_call_fallback(query, persona, resp_key)
+
+        # ── Stage 2: pro analysis with full infra context ────────────────
+        findings = self._stage2_analyse(brief, persona)
+        if findings is None:
+            log.info("IIAA: stage 2 failed; falling back to inline single-call mode")
+            return self._single_call_fallback(query, persona, resp_key)
+
+        # ── Stage 3: flash-lite role-appropriate formatting ──────────────
+        final = self._stage3_format(query, brief, findings, persona)
+        if final is None:
+            # Last-resort: hand-format the JSON so the user isn't left empty
+            final = self._minimal_format_fallback(query, brief, findings, persona)
+
+        redis.setex(resp_key, RESPONSE_CACHE_TTL, final)
+        return final
+
+    # ── Pipeline stages ──────────────────────────────────────────────────
+    def _stage1_interpret(self, query: str, persona: str) -> dict | None:
+        """LITE — parse user input into a structured brief."""
+        genai = _get_gemini_client()
+        prompt = _STAGE1_INTERPRET.format(role=_ROLE_LABELS.get(persona, persona), query=query)
+        text = self._generate(
+            model_name=Config.GEMINI_MODEL_LITE,
+            system_instruction=None,
+            user_content=prompt,
+            stage_label="stage1",
+        )
+        if not text:
+            return None
+        return self._parse_json(text, stage_label="stage1")
+
+    def _stage2_analyse(self, brief: dict, persona: str) -> dict | None:
+        """PRO — heavy analysis over the full infra context snapshot."""
+        genai = _get_gemini_client()
+        redis = get_redis()
+
+        system_prompt = _STAGE2_PROMPTS.get(persona, _STAGE2_ANALYSE_TECHLEAD)
+
+        # Prefer the Gemini CachedContent we created against the pro model;
+        # otherwise inline the Redis snapshot (or build one live).
         cache_name = redis.get(REDIS_KEY_CACHE_NAME.format(self.client_id, persona))
 
-        # Inline fallback: Redis snapshot → live build
-        def _inline_model(model_name: str):
-            snapshot = redis.get(REDIS_KEY_SNAPSHOT.format(self.client_id, persona))
-            if not snapshot:
-                log.info("IIAA: building live snapshot for persona=%s", persona)
-                snapshot = self._build_context_snapshot(role=persona)
-            system_prompt = _SYSTEM_PROMPTS.get(persona, _PROMPT_TECHLEAD)
-            return genai.GenerativeModel(
-                model_name=model_name,
-                system_instruction=(
-                    f"{system_prompt}\n\n"
-                    f"INFRASTRUCTURE CONTEXT (use these exact figures for all factual claims):\n"
-                    f"{snapshot[:30000]}"
-                ),
-            )
+        user_content = (
+            f"Refined question: {brief.get('refined_query') or brief.get('raw_query', '')}\n"
+            f"Intent: {brief.get('intent', 'general')}\n"
+            f"Focus areas: {', '.join(brief.get('focus_areas', []) or ['general'])}\n\n"
+            "Produce the JSON findings now."
+        )
 
-        # ── 4. Generate with model fallback + retry on rate limits ────────
-        model_candidates = list(dict.fromkeys([
-            Config.GEMINI_MODEL,
-            "gemini-2.5-flash",
-            "gemini-2.5-flash-preview-05-20",
-        ]))
+        if cache_name:
+            try:
+                _record_request()
+                model = genai.GenerativeModel.from_cached_content(cached_content=cache_name)
+                log.info("IIAA: stage2 using Gemini context cache (persona=%s)", persona)
+                result = model.generate_content(user_content)
+                return self._parse_json(result.text, stage_label="stage2")
+            except Exception as e:
+                if "404" in str(e) or "not found" in str(e).lower():
+                    # cache expired — drop it, fall through to inline
+                    redis.delete(REDIS_KEY_CACHE_NAME.format(self.client_id, persona))
+                    log.info("IIAA: stage2 cache expired, inlining snapshot")
+                elif _is_rate_limit_error(e):
+                    log.warning("IIAA: stage2 rate limited (%s) — aborting pipeline", e)
+                    return None
+                else:
+                    log.warning("IIAA: stage2 cached call failed (%s) — falling to inline", e)
 
-        for model_name in model_candidates:
-            use_cache = bool(cache_name)
+        snapshot = redis.get(REDIS_KEY_SNAPSHOT.format(self.client_id, persona)) \
+            or self._build_context_snapshot(role=persona)
 
-            for attempt in range(3):
-                try:
-                    if use_cache:
-                        model = genai.GenerativeModel.from_cached_content(
-                            cached_content=cache_name
-                        )
-                        log.info("IIAA: using Gemini context cache (persona=%s)", persona)
-                    else:
-                        model = _inline_model(model_name)
-                        log.info("IIAA: using inline context (persona=%s, model=%s)", persona, model_name)
+        system_instruction = (
+            f"{system_prompt}\n\n"
+            f"INFRASTRUCTURE CONTEXT (authoritative — use exact figures):\n"
+            f"{snapshot[:30000]}"
+        )
+        text = self._generate(
+            model_name=Config.GEMINI_MODEL_PRO,
+            system_instruction=system_instruction,
+            user_content=user_content,
+            stage_label="stage2",
+        )
+        if not text:
+            return None
+        return self._parse_json(text, stage_label="stage2")
 
-                    _record_request()
-                    result = model.generate_content(f"Question: {query}")
-                    text   = result.text
+    def _stage3_format(self, original_query: str, brief: dict,
+                       findings: dict, persona: str) -> str | None:
+        """LITE — format findings into role-appropriate markdown."""
+        prompt = _STAGE3_FORMAT.format(
+            role_label=_ROLE_LABELS.get(persona, persona),
+            original_query=original_query,
+            brief_json=json.dumps(brief, indent=2),
+            findings_json=json.dumps(findings, indent=2),
+            role_tone=_STAGE3_ROLE_TONE.get(persona, _STAGE3_ROLE_TONE["techlead"]),
+        )
+        return self._generate(
+            model_name=Config.GEMINI_MODEL_LITE,
+            system_instruction=None,
+            user_content=prompt,
+            stage_label="stage3",
+        )
 
-                    # Persist response in Redis
-                    redis.setex(resp_key, RESPONSE_CACHE_TTL, text)
-                    return text
-
-                except Exception as e:
-                    err = str(e)
-
-                    if use_cache and ("404" in err or "not found" in err.lower()):
-                        # Gemini cache expired — fall back to inline for this request
-                        log.info("IIAA: Gemini cache expired for persona=%s, switching to inline", persona)
-                        redis.delete(REDIS_KEY_CACHE_NAME.format(self.client_id, persona))
-                        use_cache  = False
-                        cache_name = None
-                        continue  # retry same model, now inline
-
-                    if _is_rate_limit_error(e):
-                        if attempt < 2:
-                            wait = (2 ** attempt) + random.uniform(0.5, 1.5)
-                            log.warning("IIAA: rate limited, retrying in %.1fs", wait)
-                            time.sleep(wait)
-                            continue
-                        return (
-                            "⚠️ Gemini rate limit hit after retries. "
-                            "Please wait a minute and try again."
-                        )
-
-                    if "404" in err or "not found" in err.lower():
-                        log.warning("IIAA: model %s not found, trying next", model_name)
-                        break  # next model candidate
-
-                    log.warning("IIAA: Gemini error (model=%s): %s", model_name, e)
-                    break  # non-retriable, try next model
-
-        log.warning("IIAA: all model candidates exhausted for persona=%s", persona)
+    # ── Shared low-level Gemini call with retries ────────────────────────
+    def _generate(self, *, model_name: str, system_instruction: str | None,
+                  user_content: str, stage_label: str) -> str | None:
+        """Single Gemini call with exponential-backoff retry on rate limits."""
+        genai = _get_gemini_client()
+        for attempt in range(3):
+            try:
+                kwargs = {"model_name": model_name}
+                if system_instruction:
+                    kwargs["system_instruction"] = system_instruction
+                model = genai.GenerativeModel(**kwargs)
+                _record_request()
+                result = model.generate_content(user_content)
+                return result.text
+            except Exception as e:
+                err = str(e)
+                if _is_rate_limit_error(e) and attempt < 2:
+                    wait = (2 ** attempt) + random.uniform(0.5, 1.5)
+                    log.warning("IIAA %s: rate-limited, retry in %.1fs", stage_label, wait)
+                    time.sleep(wait)
+                    continue
+                if "404" in err or "not found" in err.lower():
+                    log.warning("IIAA %s: model %s not available (%s)", stage_label, model_name, err)
+                    return None
+                log.warning("IIAA %s: %s error (%s)", stage_label, model_name, err)
+                return None
         return None
+
+    @staticmethod
+    def _parse_json(text: str, *, stage_label: str) -> dict | None:
+        """Parse JSON returned by a Gemini stage, tolerating markdown fences."""
+        if not text:
+            return None
+        raw = text.strip()
+        # strip ```json ... ``` or ``` ... ``` fences if the model slipped one in
+        if raw.startswith("```"):
+            first_nl = raw.find("\n")
+            if first_nl != -1:
+                raw = raw[first_nl + 1:]
+            if raw.endswith("```"):
+                raw = raw[:-3]
+            raw = raw.strip()
+        try:
+            return json.loads(raw)
+        except Exception as e:
+            log.warning("IIAA %s: JSON parse failed (%s); first 200 chars: %s",
+                        stage_label, e, raw[:200])
+            return None
+
+    def _single_call_fallback(self, query: str, persona: str, resp_key: str) -> str | None:
+        """Collapse the 3-stage pipeline into a single flash call when stage1/2 fails.
+
+        Uses the legacy system prompt + inline snapshot so the user always gets
+        a usable answer even if the pro tier is unavailable.
+        """
+        genai = _get_gemini_client()
+        if not genai:
+            return None
+        redis = get_redis()
+        snapshot = redis.get(REDIS_KEY_SNAPSHOT.format(self.client_id, persona)) \
+            or self._build_context_snapshot(role=persona)
+        system_prompt = _SYSTEM_PROMPTS.get(persona, _PROMPT_TECHLEAD)
+        system_instruction = (
+            f"{system_prompt}\n\n"
+            f"INFRASTRUCTURE CONTEXT (use these exact figures for all factual claims):\n"
+            f"{snapshot[:30000]}"
+        )
+        text = self._generate(
+            model_name=Config.GEMINI_MODEL,
+            system_instruction=system_instruction,
+            user_content=f"Question: {query}",
+            stage_label="fallback",
+        )
+        if text:
+            redis.setex(resp_key, RESPONSE_CACHE_TTL, text)
+        return text
+
+    @staticmethod
+    def _minimal_format_fallback(query: str, brief: dict, findings: dict, persona: str) -> str:
+        """Hand-format the JSON findings if stage 3 can't produce markdown."""
+        cq = brief.get("clarifying_questions") or []
+        cq_md = "\n".join(f"{i+1}. {q}" for i, q in enumerate(cq)) if cq else "None — the question is unambiguous."
+        kf = findings.get("key_findings") or []
+        kf_md = "\n".join(f"- {f}" for f in kf) if kf else "- No findings produced."
+        return (
+            f"**Understanding**\n{brief.get('refined_query', query)}\n\n"
+            f"**Clarifying Questions**\n{cq_md}\n\n"
+            f"**Answer**\n{kf_md}"
+        )
 
     def _ask_ollama(self, query: str, persona: str) -> str | None:
         if not Config.ENABLE_LOCAL_LLM:
