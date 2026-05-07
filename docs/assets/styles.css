@@ -164,7 +164,9 @@ pre code {
   max-width: var(--max-content);
 }
 .main.wide {
-  max-width: none;
+  /* Wide pages still have an upper bound — otherwise mermaid diagrams render
+     at their natural (small) width and look lost in a sea of empty space. */
+  max-width: 1280px;
   padding-right: 56px;
 }
 
@@ -327,7 +329,6 @@ td code { font-size: 12px; }
   padding: 20px;
   margin: 20px 0;
   overflow-x: auto;
-  text-align: center;
 }
 .diagram .caption {
   text-align: center;
@@ -337,8 +338,22 @@ td code { font-size: 12px; }
   font-style: italic;
 }
 
-/* mermaid theme tweaks */
-.mermaid { display: inline-block; }
+/* Mermaid sets width="100%" on its SVG but ALSO applies a `max-width:<natural>px`
+   inline style — net effect, the diagram never grows past its first render
+   size. Override both so the SVG fills the available card width and scales
+   uniformly. `height: auto` preserves the aspect ratio. */
+.mermaid {
+  display: block;
+  width: 100%;
+  text-align: center;
+}
+.mermaid svg {
+  width: 100% !important;
+  height: auto !important;
+  max-width: 100% !important;
+  display: block;
+  margin: 0 auto;
+}
 
 /* ── File path inline ──────────────────────────────────────────────────── */
 

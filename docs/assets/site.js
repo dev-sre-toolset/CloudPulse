@@ -24,7 +24,7 @@
         tertiaryTextColor: '#9ca3af',
         textColor:         '#e5e7eb',
         fontFamily:        'Inter, sans-serif',
-        fontSize:          '14px',
+        fontSize:          '15px',
         // sequence diagram tweaks
         actorBorder:       '#6366f1',
         actorBkg:          '#1a1d27',
@@ -38,12 +38,27 @@
         noteTextColor:     '#fbbf24',
         noteBorderColor:   '#7a5a1e',
       },
-      flowchart:    { curve: 'basis', useMaxWidth: true, htmlLabels: true },
-      sequence:     { actorMargin: 50, messageMargin: 35, mirrorActors: false, useMaxWidth: true },
+      flowchart: {
+        curve: 'basis',
+        useMaxWidth: true,
+        htmlLabels: true,
+        nodeSpacing: 60,
+        rankSpacing: 70,
+        padding: 18,
+      },
+      sequence: {
+        actorMargin: 60,
+        messageMargin: 40,
+        mirrorActors: false,
+        useMaxWidth: true,
+      },
       themeCSS: `
         .node rect, .node circle, .node polygon { stroke-width: 1.5px; }
+        .node .label { font-size: 14px !important; }
+        .cluster .label { font-size: 13px !important; font-weight: 600 !important; }
         .edgeLabel rect { fill: #1a1d27 !important; }
-        .messageText { fill: #e5e7eb !important; }
+        .edgeLabel { font-size: 12.5px !important; }
+        .messageText { fill: #e5e7eb !important; font-size: 13px !important; }
       `,
     });
   }
