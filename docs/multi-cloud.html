@@ -1,0 +1,421 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>AWS / Azure migration — CloudPulse docs</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="assets/styles.css">
+  <script src="https://cdn.jsdelivr.net/npm/mermaid@10/dist/mermaid.min.js"></script>
+  <script defer src="assets/site.js"></script>
+</head>
+<body>
+  <div class="app">
+    <aside class="sidebar">
+      <div class="brand">
+        <div class="logo">CP</div>
+        <div><span class="title">CloudPulse</span><span class="subtitle">Documentation</span></div>
+      </div>
+      <div class="section">Overview</div>
+      <nav><a href="index.html">Home</a></nav>
+      <div class="section">Architecture</div>
+      <nav>
+        <a href="architecture.html">System architecture</a>
+        <a href="data-flow.html">Data flow &amp; mutation</a>
+        <a href="ai-pipeline.html">AI pipeline (IIAA)</a>
+      </nav>
+      <div class="section">Code reference</div>
+      <nav><a href="modules.html">Module walkthrough</a></nav>
+      <div class="section">Cloud integration</div>
+      <nav>
+        <a href="gcp-integration.html">GCP integration</a>
+        <a href="multi-cloud.html">AWS / Azure migration</a>
+      </nav>
+    </aside>
+
+    <main class="main wide">
+      <div class="topbar"><div class="breadcrumb">Cloud integration · Multi-cloud</div></div>
+      <h1>Extending CloudPulse to AWS &amp; Azure</h1>
+      <p class="lead">
+        CloudPulse was built around a generic resource model — <code>resource_type</code>,
+        <code>region</code>, <code>raw_metadata_json</code>, <code>monthlyCost</code>,
+        <code>discountFactor</code> — that doesn't bake in any GCP-specific assumption.
+        Adding AWS or Azure is a matter of writing a second adapter and tagging resources
+        with their provider.
+      </p>
+
+      <h2>What stays put across all clouds</h2>
+      <table>
+        <thead><tr><th>Layer</th><th>Why it doesn't change</th></tr></thead>
+        <tbody>
+          <tr>
+            <td>Frontend (every page + component)</td>
+            <td>UI reads <code>resource_type</code> and <code>raw_metadata_json</code>; both are strings/JSON. The new resource types ("aws.ec2.instance", "az.vm") render the same way.</td>
+          </tr>
+          <tr>
+            <td>Postgres schema</td>
+            <td>Already provider-agnostic. Add <code>provider</code> + <code>account_id</code> columns to <code>resources</code> and <code>billing_data</code> for filtering.</td>
+          </tr>
+          <tr>
+            <td>IIAA pipeline + cache slices</td>
+            <td>Stage 2 prompt only mentions GCP because the snapshot does. Make the prompt provider-aware via a templated header — see below.</td>
+          </tr>
+          <tr>
+            <td>Recommendation status flow</td>
+            <td><code>new → in_progress → implemented | dismissed</code> — same on every cloud.</td>
+          </tr>
+          <tr>
+            <td>OptimizationEvent table</td>
+            <td>Same kinds (<code>instance_provisioned</code>, <code>orphan_disk_deleted</code>, etc.) map cleanly to AWS / Azure.</td>
+          </tr>
+          <tr>
+            <td>Auth, role model, task board</td>
+            <td>Tenant-level, provider-agnostic.</td>
+          </tr>
+        </tbody>
+      </table>
+
+      <h2>Where to introduce the abstraction</h2>
+
+      <p>
+        The clean cut is at the Celery ingest tasks. Today they call HTTP against the
+        mock; the GCP integration page proposes an adapter. Push that one step further:
+      </p>
+
+      <div class="diagram">
+        <pre class="mermaid">
+flowchart TB
+    subgraph Tasks["backend/app/tasks.py"]
+      ING_C[ingest_compute]
+      ING_DB[ingest_databases]
+      ING_K[ingest_kubernetes]
+      ING_S[ingest_storage_ext]
+      ING_N[ingest_network]
+      ING_B[ingest_billing]
+    end
+
+    subgraph Adapters["backend/app/cloud_adapters/"]
+      BASE[base.py — abstract methods]
+      MOCK[mock.py — current behaviour]
+      GCP[gcp.py — Google SDKs]
+      AWS[aws.py — boto3]
+      AZ[azure.py — azure-mgmt-*]
+    end
+
+    Tasks --> BASE
+    BASE -.implemented by.-> MOCK
+    BASE -.implemented by.-> GCP
+    BASE -.implemented by.-> AWS
+    BASE -.implemented by.-> AZ
+
+    style BASE fill:#1f2331,stroke:#6366f1
+        </pre>
+        <p class="caption">One abstract base, multiple concrete adapters. Tasks call the
+        base interface and never know which cloud they're talking to.</p>
+      </div>
+
+      <h3>The base interface</h3>
+      <pre><code># backend/app/cloud_adapters/base.py
+from abc import ABC, abstractmethod
+
+class CloudAdapter(ABC):
+    """Every cloud must implement this surface. Returns plain dicts in the
+    shape the rest of CloudPulse expects — see field names in mock-gcp."""
+
+    provider:    str          # "gcp" | "aws" | "azure"
+    account_id:  str          # project / account / subscription id
+
+    @abstractmethod
+    def list_compute_instances(self) -&gt; list[dict]: ...
+
+    @abstractmethod
+    def list_managed_databases(self) -&gt; list[dict]: ...
+
+    @abstractmethod
+    def list_caches(self) -&gt; list[dict]: ...
+
+    @abstractmethod
+    def list_kubernetes(self) -&gt; list[dict]: ...      # clusters with nested nodePools
+
+    @abstractmethod
+    def list_buckets(self) -&gt; list[dict]: ...
+
+    @abstractmethod
+    def list_orphan_disks(self) -&gt; list[dict]: ...
+
+    @abstractmethod
+    def list_load_balancers(self) -&gt; list[dict]: ...
+
+    @abstractmethod
+    def list_static_ips(self) -&gt; list[dict]: ...
+
+    @abstractmethod
+    def list_egress_aggregates(self) -&gt; list[dict]: ...
+
+    @abstractmethod
+    def list_security_findings(self) -&gt; list[dict]: ...
+
+    @abstractmethod
+    def daily_billing_rows(self, since: date) -&gt; list[dict]: ...
+
+    @abstractmethod
+    def effective_unit_price(self, sku: str) -&gt; float | None: ...
+</code></pre>
+
+      <h3>Multi-tenant ingestion</h3>
+      <p>
+        For a customer with workloads on more than one cloud, run the existing per-domain
+        Celery tasks per adapter:
+      </p>
+      <pre><code>@celery.task
+def ingest_all_for_account(adapter_cfg):
+    adapter = build_adapter(adapter_cfg)   # {provider, account_id, creds}
+    ingest_compute_for(adapter)
+    ingest_databases_for(adapter)
+    # ... etc
+    sync_optimization_events_for(adapter)
+
+@celery.task
+def ingest_all():
+    for cfg in CloudAccount.query.all():   # new table
+        ingest_all_for_account.delay(cfg.to_dict())
+</code></pre>
+
+      <h2>Service mapping — GCP ↔ AWS ↔ Azure</h2>
+
+      <table>
+        <thead>
+          <tr>
+            <th>CloudPulse capability</th>
+            <th>GCP (today)</th>
+            <th>AWS equivalent</th>
+            <th>Azure equivalent</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td>Virtual machines</td>
+            <td>Compute Engine</td>
+            <td>EC2 — <code>boto3.client("ec2").describe_instances()</code></td>
+            <td>Virtual Machines — <code>azure-mgmt-compute :: VirtualMachinesOperations.list_all()</code></td>
+          </tr>
+          <tr>
+            <td>VM utilisation metrics</td>
+            <td>Cloud Monitoring</td>
+            <td>CloudWatch — <code>get_metric_statistics(MetricName="CPUUtilization")</code></td>
+            <td>Azure Monitor — <code>azure-monitor :: query_metrics</code></td>
+          </tr>
+          <tr>
+            <td>Managed relational DB</td>
+            <td>Cloud SQL</td>
+            <td>RDS — <code>rds.describe_db_instances()</code></td>
+            <td>Azure SQL Database / Flexible Server — <code>azure-mgmt-sql / azure-mgmt-rdbms</code></td>
+          </tr>
+          <tr>
+            <td>Managed cache</td>
+            <td>Memorystore (Redis / Memcached)</td>
+            <td>ElastiCache — <code>elasticache.describe_cache_clusters()</code></td>
+            <td>Azure Cache for Redis — <code>azure-mgmt-redis</code></td>
+          </tr>
+          <tr>
+            <td>Data warehouse</td>
+            <td>BigQuery</td>
+            <td>Redshift / Athena — <code>redshift.describe_clusters()</code> / <code>athena.list_work_groups()</code></td>
+            <td>Synapse Analytics — <code>azure-mgmt-synapse</code></td>
+          </tr>
+          <tr>
+            <td>Managed Kubernetes</td>
+            <td>GKE</td>
+            <td>EKS — <code>eks.list_clusters()</code> + <code>describe_nodegroup()</code></td>
+            <td>AKS — <code>azure-mgmt-containerservice :: ManagedClustersOperations</code></td>
+          </tr>
+          <tr>
+            <td>Object storage</td>
+            <td>Cloud Storage</td>
+            <td>S3 — <code>s3.list_buckets()</code> + <code>s3.get_bucket_lifecycle_configuration()</code></td>
+            <td>Blob Storage — <code>azure-storage-blob :: BlobServiceClient.list_containers()</code></td>
+          </tr>
+          <tr>
+            <td>Block storage / orphan disks</td>
+            <td>Persistent Disks</td>
+            <td>EBS volumes — <code>ec2.describe_volumes(Filters=[{"Name":"status","Values":["available"]}])</code></td>
+            <td>Managed Disks — <code>azure-mgmt-compute :: DisksOperations.list()</code></td>
+          </tr>
+          <tr>
+            <td>Load balancers</td>
+            <td>Cloud Load Balancing</td>
+            <td>ELB / ALB / NLB — <code>elbv2.describe_load_balancers()</code></td>
+            <td>Azure Load Balancer / Application Gateway — <code>azure-mgmt-network</code></td>
+          </tr>
+          <tr>
+            <td>CDN</td>
+            <td>Cloud CDN</td>
+            <td>CloudFront — <code>cloudfront.list_distributions()</code></td>
+            <td>Azure Front Door / CDN — <code>azure-mgmt-cdn</code></td>
+          </tr>
+          <tr>
+            <td>Static / unused public IPs</td>
+            <td>Compute Addresses</td>
+            <td>Elastic IPs — <code>ec2.describe_addresses()</code></td>
+            <td>Public IP Addresses — <code>azure-mgmt-network :: PublicIPAddressesOperations</code></td>
+          </tr>
+          <tr>
+            <td>NAT</td>
+            <td>Cloud NAT</td>
+            <td>NAT Gateway — <code>ec2.describe_nat_gateways()</code></td>
+            <td>NAT Gateway — <code>azure-mgmt-network :: NatGatewaysOperations</code></td>
+          </tr>
+          <tr>
+            <td>VPN tunnels</td>
+            <td>Cloud VPN</td>
+            <td>Site-to-Site VPN — <code>ec2.describe_vpn_connections()</code></td>
+            <td>Virtual Network Gateway — <code>azure-mgmt-network :: VirtualNetworkGateways</code></td>
+          </tr>
+          <tr>
+            <td>Security findings (CIS)</td>
+            <td>Security Command Center</td>
+            <td>Security Hub — <code>securityhub.get_findings()</code></td>
+            <td>Microsoft Defender for Cloud — <code>azure-mgmt-security :: AlertsOperations</code></td>
+          </tr>
+          <tr>
+            <td>Billing / usage with discounts</td>
+            <td>BigQuery billing-export (net cost)</td>
+            <td>Cost &amp; Usage Reports (CUR) → Athena / Redshift — net of EDP, RIs, Savings Plans</td>
+            <td>Cost Management exports → Azure Storage / Synapse — net of Reservations, Savings Plans, EA</td>
+          </tr>
+          <tr>
+            <td>Committed-use discount equivalent</td>
+            <td>CUDs / Sustained-use</td>
+            <td>Reserved Instances + Savings Plans</td>
+            <td>Reservations + Azure Savings Plan for compute</td>
+          </tr>
+        </tbody>
+      </table>
+
+      <h2>Per-cloud check parity</h2>
+
+      <p>
+        The agent's check modules in <span class="path">backend/app/agents/checks/</span>
+        are written against generic resource fields, but a few have GCP-specific names
+        that need mapping:
+      </p>
+
+      <table>
+        <thead>
+          <tr><th>Check</th><th>GCP field today</th><th>AWS equivalent</th><th>Azure equivalent</th></tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td>SQL public IP detection</td>
+            <td><code>publicIpEnabled</code></td>
+            <td><code>PubliclyAccessible</code> on RDS</td>
+            <td><code>publicNetworkAccess == 'Enabled'</code></td>
+          </tr>
+          <tr>
+            <td>HA / regional</td>
+            <td><code>availabilityType == 'REGIONAL'</code></td>
+            <td><code>MultiAZ == True</code></td>
+            <td><code>zoneRedundant == True</code> or <code>zones.count &gt;= 2</code></td>
+          </tr>
+          <tr>
+            <td>Spot / preemptible candidate</td>
+            <td><code>scheduling.preemptible</code></td>
+            <td><code>InstanceLifecycle == 'spot'</code></td>
+            <td><code>priority == 'Spot'</code></td>
+          </tr>
+          <tr>
+            <td>K8s control plane SKU</td>
+            <td><code>locationType == 'REGIONAL'</code></td>
+            <td>EKS control plane is regional by default — no per-cluster SKU; check <code>endpointPublicAccess</code> instead</td>
+            <td><code>skuTier == 'Paid'</code> on AKS (for SLA)</td>
+          </tr>
+          <tr>
+            <td>BQ slot reservation</td>
+            <td><code>pricingModel</code> on BigQuery</td>
+            <td>Redshift Reserved Nodes / Athena workgroup limits</td>
+            <td>Synapse SQL pool DWU commitment</td>
+          </tr>
+        </tbody>
+      </table>
+
+      <p>
+        The cleanest pattern is to <em>normalise at the adapter</em> — emit synthetic
+        boolean fields like <code>publicIpEnabled</code> on every adapter so the checks
+        don't grow per-cloud branches.
+      </p>
+
+      <h2>Make IIAA prompts provider-aware</h2>
+
+      <p>
+        Three prompts in <span class="path">backend/app/agents/iiaa.py</span> hard-code
+        "ScaleTech on GCP". Parameterise the cloud name:
+      </p>
+      <pre><code># before
+_STAGE2_ANALYSE_TECHLEAD = """You are IIAA's analytical engine for ScaleTech on GCP, ..."""
+
+# after
+_STAGE2_ANALYSE_TECHLEAD = """You are IIAA's analytical engine for {customer} on {cloud_label}, ..."""
+
+def stage2_prompt(role, cloud):
+    return _STAGE2_PROMPTS[role].format(
+        customer=Config.CUSTOMER_NAME,
+        cloud_label={"gcp": "Google Cloud", "aws": "AWS", "azure": "Microsoft Azure"}[cloud],
+    )
+</code></pre>
+
+      <p>
+        For multi-cloud customers, build one slice cache per
+        <code>(role, slice, cloud)</code> instead of <code>(role, slice)</code>. The cache
+        slice list grows linearly with provider count — which is OK because most
+        customers won't be on three clouds at once.
+      </p>
+
+      <h2>Ingestion frequency caveats</h2>
+      <ul>
+        <li><strong>AWS Cost &amp; Usage Reports</strong> land daily, not hourly. Run <code>ingest_billing</code> once a day for AWS accounts and pull current-day estimates from the Cost Explorer API.</li>
+        <li><strong>Azure Cost Management</strong> exports are daily too. Same approach.</li>
+        <li><strong>GCP billing export</strong> updates ~hourly — current behaviour is fine.</li>
+        <li><strong>CloudWatch metrics</strong> require either Detailed Monitoring (paid) or 5-minute aggregations. Reflect this honestly in the dashboard tooltips.</li>
+      </ul>
+
+      <h2>Migration checklist</h2>
+
+      <ol class="steps">
+        <li><strong>Add <code>provider</code> + <code>account_id</code> to <code>resources</code> and <code>billing_data</code>.</strong> Make them part of the dedupe key in every UPSERT.</li>
+        <li><strong>Create <code>cloud_accounts</code> table</strong> — one row per (tenant, provider, account_id, encrypted_credentials).</li>
+        <li><strong>Refactor <code>tasks.py</code></strong> from "single mock" to "per-account loop". The orchestrator becomes <code>ingest_all → for each account: ingest_all_for_account.delay(account.cfg)</code>.</li>
+        <li><strong>Implement <code>cloud_adapters/aws.py</code> and / or <code>cloud_adapters/azure.py</code></strong> against the base interface. Reuse the GCP adapter as a reference.</li>
+        <li><strong>Normalise resource fields at the adapter</strong> — synthetic <code>publicIpEnabled</code>, <code>availabilityType</code>, etc. — so check modules stay cloud-agnostic.</li>
+        <li><strong>Per-cloud billing query</strong> — CUR / Cost Management → same <code>(date, cost_type, region, game_title, cost)</code> shape.</li>
+        <li><strong>Frontend filter</strong> — add a "Cloud" pill row to the dashboard top, default "All". Filter is applied at the API layer.</li>
+        <li><strong>IIAA prompts</strong> — replace hard-coded "GCP" with a placeholder; route per-account questions to per-cloud snapshots.</li>
+      </ol>
+
+      <h2>What you don't need to rebuild</h2>
+      <div class="callout good">
+        Recommendation engine, AI pipeline, MoM cost panels, security framework, role
+        model, task board, ChatAssistant, every dashboard component — they all keep
+        working as-is. The investment is in the adapter, the per-cloud check
+        normalisation, and the multi-account orchestration. The dashboards never need to
+        know which cloud the data came from.
+      </div>
+
+      <h2>Suggested file layout (post-migration)</h2>
+      <pre><code>backend/app/cloud_adapters/
+├── __init__.py            # build_adapter(cfg) → instance
+├── base.py                # CloudAdapter ABC
+├── mock.py                # current mock-gcp behaviour, kept for tests + demos
+├── gcp.py                 # google-cloud-* SDKs
+├── aws.py                 # boto3
+├── azure.py               # azure-mgmt-* / azure-identity
+└── normalise.py           # synthetic-field helpers shared across adapters</code></pre>
+
+      <p>
+        For a worked GCP example you can use as a template, see
+        <a href="gcp-integration.html">GCP integration</a>.
+      </p>
+    </main>
+  </div>
+</body>
+</html>

@@ -3,7 +3,7 @@ from flask import Blueprint, jsonify, current_app, request
 from sqlalchemy import func, text
 
 from ..extensions import db
-from ..models import BillingData, Recommendation, Resource
+from ..models import BillingData, Recommendation, Resource, OptimizationEvent
 from ..agents.ccoa import CCOAAgent
 from ..config import Config
 
@@ -56,6 +56,14 @@ def executive_dashboard():
         })
 
     # ── Regional Efficiency ───────────────────────────────────────────────────
+    # Real metrics derived from ingested data. The previous version used a
+    # random.Random(42) seed for p95_latency_ms / cost_per_player so neither
+    # column meant anything — drop them. New columns:
+    #   - 30d cost (from billing)
+    #   - avg egress GB/day (from network.egress aggregates)
+    #   - avg ingress GB/day (NAT throughput is a usable proxy for inbound)
+    #   - total disk GB by category (compute + databases + storage buckets)
+
     region_rows = (
         db.session.query(
             BillingData.region,
@@ -68,18 +76,68 @@ def executive_dashboard():
         .group_by(BillingData.region)
         .all()
     )
-    import random
-    rng = random.Random(42)
-    regional_scorecard = [
-        {
-            "region": r.region or "unknown",
-            "cost": round(float(r.total), 2),
-            "p95_latency_ms": round(rng.uniform(18, 95), 1),
-            "cost_per_player": round(float(r.total) / rng.randint(50000, 500000), 4),
-        }
-        for r in region_rows
-        if r.region
-    ]
+
+    # Pre-aggregate disk + traffic per region from existing Resource rows.
+    # disk_by_region[region][category] = total GB
+    disk_by_region: dict = {}
+    egress_by_region: dict = {}
+    ingress_by_region: dict = {}
+
+    for r in Resource.query.filter_by(client_id=CLIENT_ID).all():
+        meta = r.raw_metadata_json or {}
+        rgn = r.region or "unknown"
+        # Disk bucket categorisation
+        category = (
+            "compute"  if r.resource_type == "compute.instance"
+            else "database" if r.resource_type in ("sql.instance", "bigquery.dataset")
+            else "storage"  if r.resource_type in ("storage.bucket", "storage.orphan_disk", "storage.snapshot_policy")
+            else "kubernetes" if r.resource_type in ("gke.cluster", "gke.nodepool")
+            else "cache" if r.resource_type in ("redis.instance", "memcache.instance")
+            else "other"
+        )
+        disk_gb = (
+            float(meta.get("diskSizeGb", 0) or 0)
+            + float(meta.get("sizeGb", 0) or 0)
+            + float(meta.get("totalStorageGb", 0) or 0)
+        )
+        if disk_gb > 0:
+            disk_by_region.setdefault(rgn, {}).setdefault(category, 0.0)
+            disk_by_region[rgn][category] += disk_gb
+
+        # Egress: prefer per-region detailed egress aggregates.
+        if r.resource_type == "network.egress":
+            gb30d = float(meta.get("totalGb30d", 0) or sum(
+                row.get("gb30d", 0) for row in (meta.get("rows") or [])
+            ))
+            if gb30d:
+                egress_by_region[rgn] = egress_by_region.get(rgn, 0.0) + gb30d
+        # Ingress proxy: NAT gateway 30d throughput (outbound-from-VPC; the
+        # inverse direction of LB ingress, but it's the closest signal in
+        # mock-gcp without making something up).
+        if r.resource_type == "network.nat":
+            gb30d = float(meta.get("totalGb30d", 0) or 0)
+            if gb30d:
+                ingress_by_region[rgn] = ingress_by_region.get(rgn, 0.0) + gb30d
+        # Load-balancer throughput is a clean ingress signal.
+        if r.resource_type == "network.loadbalancer":
+            gb30d = float(meta.get("totalGb30d", 0) or 0)
+            if gb30d:
+                ingress_by_region[rgn] = ingress_by_region.get(rgn, 0.0) + gb30d
+
+    regional_scorecard = []
+    for r in region_rows:
+        rgn = r.region or "unknown"
+        if not r.region:
+            continue
+        disk_breakdown = disk_by_region.get(rgn, {})
+        regional_scorecard.append({
+            "region":              rgn,
+            "cost":                round(float(r.total), 2),
+            "avg_egress_gb_day":   round(egress_by_region.get(rgn, 0.0) / 30, 2),
+            "avg_ingress_gb_day":  round(ingress_by_region.get(rgn, 0.0) / 30, 2),
+            "total_disk_gb":       round(sum(disk_breakdown.values()), 2),
+            "disk_by_category":    {k: round(v, 2) for k, v in disk_breakdown.items()},
+        })
 
     # ── Budget vs Actual ──────────────────────────────────────────────────────
     mtd_row = (
@@ -280,6 +338,143 @@ def executive_savings():
         "idle_resource_annual_savings": round(unused_savings, 2),
         "savings_by_category": savings_by_category,
         "savings_by_subcategory": savings_by_subcategory,
+    })
+
+
+# ── Cost trend (MoM + new-infra) ─────────────────────────────────────────────
+# Powers the MoM cost reduction panel AND the new-infrastructure-cost panel
+# on both the Executive and Engineering Lead dashboards.
+#
+# Returns one row per month for the past N months:
+#   {
+#     "period":              "YYYY-MM",
+#     "total_cost":           sum of BillingData.total_cost in that month,
+#     "mom_delta_usd":        diff vs previous month (negative = saved),
+#     "mom_delta_pct":        same as a percentage,
+#     "new_infra_cost":       monthly cost of resources first provisioned
+#                             that month (from optimization_events kind=
+#                             'instance_provisioned'),
+#     "realised_savings":     sum of monthly_saving from events that occurred
+#                             that month (orphan deletes, redis downgrades,
+#                             gke pool scale-downs, instance decommissions),
+#   }
+#
+# Engineering Lead reads the same endpoint so we don't duplicate logic.
+
+@executive_bp.get("/executive/cost-trend")
+def executive_cost_trend():
+    months_back = int(request.args.get("months", 14))
+
+    rows = (
+        db.session.query(
+            func.date_trunc("month", BillingData.date_day).label("month"),
+            func.sum(BillingData.total_cost).label("total"),
+        )
+        .filter(
+            BillingData.client_id == CLIENT_ID,
+            BillingData.date_day >= text(f"CURRENT_DATE - INTERVAL '{months_back * 31} days'"),
+        )
+        .group_by(text("month"))
+        .order_by(text("month"))
+        .all()
+    )
+
+    # Group optimisation events by month for new-infra and realised-savings cols.
+    ev_rows = (
+        db.session.query(
+            func.date_trunc("month", OptimizationEvent.occurred_at).label("month"),
+            func.sum(OptimizationEvent.monthly_cost).label("new_infra"),
+            func.sum(OptimizationEvent.monthly_saving).label("savings"),
+            func.count(OptimizationEvent.event_id).label("event_count"),
+        )
+        .filter(OptimizationEvent.client_id == CLIENT_ID)
+        .group_by(text("month"))
+        .all()
+    )
+    ev_by_month = {
+        str(r.month)[:7]: {
+            "new_infra": float(r.new_infra or 0),
+            "savings":   float(r.savings or 0),
+            "events":    int(r.event_count or 0),
+        }
+        for r in ev_rows
+    }
+
+    out = []
+    prev_total = None
+    for r in rows:
+        period = str(r.month)[:7]
+        total = round(float(r.total or 0), 2)
+        delta_usd = round(total - prev_total, 2) if prev_total is not None else 0
+        delta_pct = round((delta_usd / prev_total * 100), 2) if prev_total else 0
+        ev = ev_by_month.get(period, {"new_infra": 0, "savings": 0, "events": 0})
+        out.append({
+            "period":            period,
+            "total_cost":        total,
+            "mom_delta_usd":     delta_usd,
+            "mom_delta_pct":     delta_pct,
+            "new_infra_cost":    round(ev["new_infra"], 2),
+            "realised_savings":  round(ev["savings"], 2),
+            "event_count":       ev["events"],
+        })
+        prev_total = total
+
+    # New-infra detail breakdown (last 90d) — what was provisioned and where.
+    new_infra_rows = (
+        OptimizationEvent.query
+        .filter(OptimizationEvent.client_id == CLIENT_ID,
+                OptimizationEvent.kind == "instance_provisioned",
+                OptimizationEvent.occurred_at >= text("CURRENT_DATE - INTERVAL '90 days'"))
+        .order_by(OptimizationEvent.occurred_at.desc())
+        .limit(50)
+        .all()
+    )
+    new_infra_detail = [
+        {
+            "occurred_at":   e.occurred_at.isoformat(),
+            "name":          e.resource_name,
+            "category":      e.category,
+            "region":        e.region,
+            "monthly_cost":  float(e.monthly_cost or 0),
+            "machine_type":  (e.payload_json or {}).get("machine_type"),
+        }
+        for e in new_infra_rows
+    ]
+
+    realised_rows = (
+        OptimizationEvent.query
+        .filter(OptimizationEvent.client_id == CLIENT_ID,
+                OptimizationEvent.monthly_saving > 0,
+                OptimizationEvent.occurred_at >= text("CURRENT_DATE - INTERVAL '90 days'"))
+        .order_by(OptimizationEvent.occurred_at.desc())
+        .limit(50)
+        .all()
+    )
+    realised_detail = [
+        {
+            "occurred_at":     e.occurred_at.isoformat(),
+            "name":            e.resource_name,
+            "category":        e.category,
+            "region":          e.region,
+            "monthly_saving":  float(e.monthly_saving or 0),
+            "kind":            e.kind,
+        }
+        for e in realised_rows
+    ]
+
+    summary_window = out[-3:] if len(out) >= 3 else out
+    summary = {
+        "months_returned":          len(out),
+        "total_new_infra_90d":      round(sum(r["monthly_cost"] for r in new_infra_detail), 2),
+        "total_realised_savings_90d": round(sum(r["monthly_saving"] for r in realised_detail), 2),
+        "avg_mom_delta_pct_3mo":    round(sum(r["mom_delta_pct"] for r in summary_window) / max(1, len(summary_window)), 2),
+    }
+
+    return jsonify({
+        "summary":          summary,
+        "monthly":          out,
+        "new_infra_detail": new_infra_detail,
+        "realised_detail":  realised_detail,
     })
 
 

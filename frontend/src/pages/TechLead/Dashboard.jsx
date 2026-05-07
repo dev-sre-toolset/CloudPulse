@@ -10,6 +10,7 @@ import LoadingSpinner from '../../components/common/LoadingSpinner'
 import SeverityBadge from '../../components/common/SeverityBadge'
 import ResourceDetailModal from '../../components/ResourceDetailModal'
 import TaskCreationModal from '../../components/TaskCreationModal'
+import CostTrendPanel from '../../components/CostTrendPanel'
 
 const SEV_COLORS = { critical: '#ef4444', high: '#f97316', medium: '#f59e0b', low: '#3b82f6' }
 const GPU_GRADIENT = (util) => util > 80 ? '#22c55e' : util > 50 ? '#f59e0b' : '#ef4444'
@@ -104,6 +105,9 @@ export default function TechLeadDashboard() {
         <MetricCard title="Critical Issues"    icon={AlertTriangle} value={kpis?.open_critical ?? 0}              color="danger" />
         <MetricCard title="GKE EOL Warnings"   icon={Cpu}           value={kpis?.gke_eol_warnings?.length ?? 0}  color="warning" />
       </div>
+
+      {/* Month-over-month cost trend + new infrastructure breakdown */}
+      <CostTrendPanel months={14} />
 
       {/* IRS + Compliance Trend */}
       <div className="grid grid-cols-1 lg:grid-cols-3 gap-4">

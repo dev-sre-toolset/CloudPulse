@@ -1,0 +1,369 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>GCP integration — CloudPulse docs</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="assets/styles.css">
+  <script src="https://cdn.jsdelivr.net/npm/mermaid@10/dist/mermaid.min.js"></script>
+  <script defer src="assets/site.js"></script>
+</head>
+<body>
+  <div class="app">
+    <aside class="sidebar">
+      <div class="brand">
+        <div class="logo">CP</div>
+        <div><span class="title">CloudPulse</span><span class="subtitle">Documentation</span></div>
+      </div>
+      <div class="section">Overview</div>
+      <nav><a href="index.html">Home</a></nav>
+      <div class="section">Architecture</div>
+      <nav>
+        <a href="architecture.html">System architecture</a>
+        <a href="data-flow.html">Data flow &amp; mutation</a>
+        <a href="ai-pipeline.html">AI pipeline (IIAA)</a>
+      </nav>
+      <div class="section">Code reference</div>
+      <nav><a href="modules.html">Module walkthrough</a></nav>
+      <div class="section">Cloud integration</div>
+      <nav>
+        <a href="gcp-integration.html">GCP integration</a>
+        <a href="multi-cloud.html">AWS / Azure migration</a>
+      </nav>
+    </aside>
+
+    <main class="main wide">
+      <div class="topbar"><div class="breadcrumb">Cloud integration · GCP</div></div>
+      <h1>Wiring CloudPulse to a real GCP account</h1>
+      <p class="lead">
+        The mock-gcp container exposes the same shape of REST endpoints CloudPulse expects
+        from a cloud. Pointing the platform at a real Google Cloud project means replacing
+        <strong>one container</strong> — leave the backend, frontend, agents, and database
+        schema entirely untouched.
+      </p>
+
+      <h2>What changes, what doesn't</h2>
+
+      <div class="diagram">
+        <pre class="mermaid">
+flowchart LR
+    FE[Frontend] -->|unchanged| API[Flask API]
+    API -->|unchanged| PG[(Postgres)]
+    API -->|unchanged| RD[(Redis)]
+    W[Celery worker] --> PG
+    W --> RD
+
+    subgraph BeforeBox["Before — mock"]
+      M[mock-gcp Flask :8080]
+      M --- VOL[(state.json)]
+    end
+
+    subgraph AfterBox["After — real GCP"]
+      direction TB
+      A[GCP adapter<br/>library]
+      GCP{GCP services}
+      A --> GCP
+    end
+
+    W -.swap-out.-> M
+    W -.swap-in.-> A
+
+    style BeforeBox stroke:#fbbf24
+    style AfterBox  stroke:#34d399
+        </pre>
+        <p class="caption">Replace the mock with a thin adapter layer. Everything above the
+        worker stays the same.</p>
+      </div>
+
+      <h3>Stays the same</h3>
+      <ul>
+        <li><strong>Frontend</strong> — every dashboard reads from Postgres via the Flask API.</li>
+        <li><strong>Postgres schema</strong> — <code>resources</code>, <code>billing_data</code>, <code>recommendations</code>, <code>optimization_events</code>, <code>security_checks</code> all stay.</li>
+        <li><strong>CCOA / SCA / IIAA agents</strong> — they read from Postgres, not the cloud directly.</li>
+        <li><strong>Celery beat schedule</strong> — same hourly cadence.</li>
+        <li><strong>Authentication, role model, task board, recommendations CRUD.</strong></li>
+      </ul>
+
+      <h3>Changes</h3>
+      <ol class="steps">
+        <li><strong>Replace mock-gcp with adapter calls.</strong> The HTTP-based <code>_gcp(path)</code> helper in <span class="path">backend/app/tasks.py</span> becomes a thin layer over the official Google Cloud Python SDKs.</li>
+        <li><strong>Wire BigQuery billing-export.</strong> Real billing arrives via a BQ export, not a REST endpoint. Build a billing adapter that runs scheduled queries.</li>
+        <li><strong>Service account + IAM.</strong> Provision a viewer SA, mount its JSON key into the worker container.</li>
+        <li><strong>Itemised pricing.</strong> Replace the <code>discountFactor</code> heuristic with the customer's real CUD discounts pulled from billing-export <code>price_history</code>.</li>
+        <li><strong>Drop <code>/admin/mutate</code>.</strong> The mutation log existed only for the demo. In production, optimisation events come from your IaC pipeline (commit hooks, Terraform Cloud webhooks) writing directly into <code>optimization_events</code>.</li>
+      </ol>
+
+      <h2>Adapter pattern</h2>
+
+      <p>
+        Today, every Celery ingest task calls <code>_gcp(path)</code> which does an HTTP
+        request to the mock. Refactor that into a pluggable adapter:
+      </p>
+
+      <pre><code># backend/app/cloud_adapters/__init__.py
+from .gcp import GCPAdapter
+from .mock import MockAdapter
+
+ADAPTERS = {"gcp": GCPAdapter, "mock": MockAdapter}
+
+def get_adapter():
+    name = os.environ.get("CLOUD_ADAPTER", "mock")
+    return ADAPTERS[name]()
+</code></pre>
+
+      <pre><code># backend/app/cloud_adapters/gcp.py
+from google.cloud import compute_v1, sql_v1, container_v1
+from google.cloud import bigquery, redis_v1, storage
+from google.cloud import billing_v1
+
+class GCPAdapter:
+    def __init__(self):
+        self.project = os.environ["GCP_PROJECT_ID"]
+        self.compute = compute_v1.InstancesClient()
+        self.sql     = sql_v1.SqlInstancesServiceClient()
+        # ... etc
+
+    def list_compute_instances(self):
+        request = compute_v1.AggregatedListInstancesRequest(project=self.project)
+        out = []
+        for zone, scoped_list in self.compute.aggregated_list(request=request):
+            for inst in (scoped_list.instances or []):
+                out.append(self._compute_to_dict(inst))
+        return out
+
+    def _compute_to_dict(self, inst):
+        # Map Google's protobuf to the dict shape the rest of CloudPulse already expects.
+        return {
+            "id":            str(inst.id),
+            "name":          inst.name,
+            "machineTypeName": inst.machine_type.split("/")[-1],
+            "zone":           inst.zone.split("/")[-1],
+            "region":         "-".join(inst.zone.split("/")[-1].split("-")[:-1]),
+            "status":         inst.status,
+            "diskSizeGb":     sum(d.disk_size_gb for d in inst.disks),
+            "currentCpuUtilization":   self._monitoring_cpu(inst.id),    # see Monitoring section
+            "currentMemoryUtilization":self._monitoring_mem(inst.id),
+            "hourlyCost":     self._pricing_lookup(inst.machine_type),    # see Pricing section
+            "discountFactor": self._discount_for_sku(inst.machine_type),  # from CUD export
+            "labels":         dict(inst.labels),
+            ...
+        }
+</code></pre>
+
+      <p>
+        With the adapter in place, every existing ingest task changes one line — from
+        <code>data = _gcp(...)</code> to <code>data = adapter.list_compute_instances()</code>.
+        Everything downstream (UPSERT, CCOA checks, CostTrendPanel) works without
+        modification because the dict shape is preserved.
+      </p>
+
+      <h2>Per-service mapping</h2>
+
+      <table>
+        <thead>
+          <tr>
+            <th>CloudPulse needs</th>
+            <th>Mock endpoint (today)</th>
+            <th>Real GCP API + Python SDK</th>
+            <th>IAM role</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td>Compute instances + utilisation</td>
+            <td><code>/compute/v1/projects/{p}/aggregatedList/instances</code></td>
+            <td><code>compute_v1.InstancesClient.aggregated_list()</code> + <code>monitoring_v3.MetricServiceClient</code> for CPU/mem</td>
+            <td><code>roles/compute.viewer</code>, <code>roles/monitoring.viewer</code></td>
+          </tr>
+          <tr>
+            <td>Persistent disks (incl. orphans)</td>
+            <td><code>/compute/v1/projects/{p}/aggregatedList/disks</code> + <code>/.../orphanDisks</code></td>
+            <td><code>compute_v1.DisksClient.aggregated_list()</code>; orphan = <code>users == []</code></td>
+            <td><code>roles/compute.viewer</code></td>
+          </tr>
+          <tr>
+            <td>Cloud SQL instances</td>
+            <td><code>/sql/v1/projects/{p}/instances</code></td>
+            <td><code>sql_v1.SqlInstancesServiceClient.list()</code></td>
+            <td><code>roles/cloudsql.viewer</code></td>
+          </tr>
+          <tr>
+            <td>BigQuery datasets + reservations</td>
+            <td><code>/bigquery/v2/projects/{p}/datasets</code> + <code>/.../reservations</code></td>
+            <td><code>bigquery.Client.list_datasets()</code> + <code>bigquery_reservation_v1.ReservationServiceClient</code></td>
+            <td><code>roles/bigquery.metadataViewer</code>, <code>roles/bigquery.resourceViewer</code></td>
+          </tr>
+          <tr>
+            <td>Memorystore (Redis + Memcached)</td>
+            <td><code>/redis/v1/...</code>, <code>/memcache/v1/...</code></td>
+            <td><code>redis_v1.CloudRedisClient.list_instances()</code>, <code>memcache_v1.CloudMemcacheClient.list_instances()</code></td>
+            <td><code>roles/redis.viewer</code>, <code>roles/memcache.viewer</code></td>
+          </tr>
+          <tr>
+            <td>GKE clusters + node pools</td>
+            <td><code>/container/v2/projects/{p}/locations/-/clusters</code></td>
+            <td><code>container_v1.ClusterManagerClient.list_clusters()</code> (clusters embed nodePools)</td>
+            <td><code>roles/container.viewer</code></td>
+          </tr>
+          <tr>
+            <td>Cloud Storage buckets</td>
+            <td><code>/storage/v2/b</code></td>
+            <td><code>storage.Client.list_buckets()</code> + <code>storage.Bucket.lifecycle_rules</code> + Storage Insights for sizeGb / lastAccessDays</td>
+            <td><code>roles/storage.objectViewer</code>, <code>roles/storage.insightsCollector</code></td>
+          </tr>
+          <tr>
+            <td>Load balancers</td>
+            <td><code>/compute/v1/.../forwardingRules</code></td>
+            <td><code>compute_v1.GlobalForwardingRulesClient.list()</code> + <code>BackendServicesClient</code> for health</td>
+            <td><code>roles/compute.viewer</code></td>
+          </tr>
+          <tr>
+            <td>Static IPs / NAT / VPN / CDN</td>
+            <td><code>/compute/v1/.../addresses</code> et al.</td>
+            <td><code>compute_v1.AddressesClient</code>, <code>RoutersClient</code>, <code>VpnTunnelsClient</code>, <code>BackendBucketsClient</code></td>
+            <td><code>roles/compute.networkViewer</code></td>
+          </tr>
+          <tr>
+            <td>Detailed egress per (src, dest, kind)</td>
+            <td><code>/compute/v1/.../detailedEgress</code></td>
+            <td>BigQuery on the billing-export <code>gcp_billing_export_v1_*</code> table grouped by <code>service.description = 'Networking'</code> + <code>sku.description</code></td>
+            <td><code>roles/bigquery.user</code> on the billing dataset</td>
+          </tr>
+          <tr>
+            <td>CIS findings</td>
+            <td><code>/security/v1/projects/{p}/findings</code></td>
+            <td>Security Command Center via <code>securitycenter_v1.SecurityCenterClient.list_findings()</code></td>
+            <td><code>roles/securitycenter.findingsViewer</code></td>
+          </tr>
+          <tr>
+            <td>Spend (daily, with discounts)</td>
+            <td><code>/billing/v1/billingAccounts/{a}/reports</code></td>
+            <td>BigQuery query against billing-export — see next section</td>
+            <td><code>roles/bigquery.dataViewer</code> on billing dataset</td>
+          </tr>
+        </tbody>
+      </table>
+
+      <h2>Billing pipeline — the only big shape change</h2>
+
+      <p>
+        Real GCP doesn't expose daily billing as a REST endpoint. It writes a stream of
+        SKU-level rows to a BigQuery table you set up via a one-time
+        <em>billing export</em>. CloudPulse's billing adapter runs a scheduled query
+        against it.
+      </p>
+
+      <h3>Step 1 — enable the export</h3>
+      <ol class="steps">
+        <li>In Cloud Billing → Billing export, enable "Detailed usage cost" and pick a destination dataset (e.g. <code>scaletech-billing.cloudpulse_export</code>).</li>
+        <li>Wait ~24 h for the first day's data to land.</li>
+        <li>Grant the CloudPulse service account <code>roles/bigquery.dataViewer</code> on that dataset and <code>roles/bigquery.jobUser</code> at project level.</li>
+      </ol>
+
+      <h3>Step 2 — query shape</h3>
+      <p>
+        The export table has SKU-level granularity. Aggregate it into the same
+        <code>(date, cost_type, region, game_title, cost)</code> shape CloudPulse already
+        stores. The <code>game_title</code> needs to come from a label on each resource
+        (e.g. <code>labels.game-title</code>); your IaC should already attach this.
+      </p>
+      <pre><code>SELECT
+  DATE(usage_start_time) AS date,
+  CASE
+    WHEN service.description LIKE 'Compute%'  THEN 'compute'
+    WHEN service.description LIKE 'Cloud SQL%' THEN 'database'
+    WHEN service.description LIKE '%BigQuery%' THEN 'bigquery'
+    WHEN service.description LIKE '%Memorystore%' THEN 'cache'
+    WHEN service.description LIKE '%Kubernetes%' THEN 'kubernetes'
+    WHEN service.description LIKE 'Networking%' THEN 'network'
+    WHEN service.description LIKE '%Storage%'  THEN 'storage'
+    ELSE 'other'
+  END AS cost_type,
+  location.region AS region,
+  IFNULL((SELECT value FROM UNNEST(labels) WHERE key = 'game-title'), 'unattributed') AS game_title,
+  SUM(cost) - IFNULL(SUM((SELECT SUM(c.amount) FROM UNNEST(credits) c)), 0) AS cost,
+  currency
+FROM `scaletech-billing.cloudpulse_export.gcp_billing_export_v1_XXXXXX`
+WHERE usage_start_time &gt;= TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL 30 DAY)
+GROUP BY date, cost_type, region, game_title, currency</code></pre>
+
+      <p>
+        Subtracting credits gives you the customer's <em>net</em> cost — i.e. exactly the
+        discounted figure CloudPulse needs. This replaces the synthetic
+        <code>discountFactor</code> entirely.
+      </p>
+
+      <h3>Step 3 — itemised pricing</h3>
+      <p>
+        For "what would this Cloud SQL instance cost if we right-sized it to db-n1-standard-4?"
+        questions, you need the customer's per-SKU price. Same export table:
+      </p>
+      <pre><code>SELECT
+  sku.id, sku.description, service.description, location.region,
+  SUM(usage.amount) AS usage_units,
+  SUM(cost) AS gross_cost,
+  SUM(cost) - IFNULL(SUM((SELECT SUM(c.amount) FROM UNNEST(credits) c)), 0) AS net_cost,
+  -- effective unit price (after discounts)
+  SAFE_DIVIDE(
+    SUM(cost) - IFNULL(SUM((SELECT SUM(c.amount) FROM UNNEST(credits) c)), 0),
+    SUM(usage.amount)
+  ) AS effective_unit_price
+FROM `scaletech-billing.cloudpulse_export.gcp_billing_export_v1_XXXXXX`
+WHERE usage_start_time &gt;= TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL 30 DAY)
+GROUP BY sku.id, sku.description, service.description, location.region</code></pre>
+      <p>
+        Cache the SKU → effective_unit_price map in Redis under
+        <code>cloudpulse:pricing:{client}:{sku}</code> with a 24-h TTL. The reliability
+        cost-delta math in <span class="path">backend/app/api/techlead.py</span> reads this
+        map instead of <code>meta.get("discountFactor")</code>.
+      </p>
+
+      <h2>Service account &amp; secrets</h2>
+
+      <ol class="steps">
+        <li>Create a SA: <code>gcloud iam service-accounts create cloudpulse-reader --display-name="CloudPulse read-only"</code></li>
+        <li>Bind the role bundle from the table above.</li>
+        <li>Generate a JSON key (or use Workload Identity if running on GKE):<br/><code>gcloud iam service-accounts keys create ./cloudpulse-key.json --iam-account=cloudpulse-reader@PROJECT.iam.gserviceaccount.com</code></li>
+        <li>Mount the key into the worker container as <code>/secrets/cloudpulse-key.json</code> and set <code>GOOGLE_APPLICATION_CREDENTIALS=/secrets/cloudpulse-key.json</code>.</li>
+        <li>Set <code>CLOUD_ADAPTER=gcp</code> + <code>GCP_PROJECT_ID=...</code> + <code>GCP_BILLING_DATASET=...</code> in the worker's environment.</li>
+      </ol>
+
+      <div class="callout danger">
+        <strong>Never bundle keys into the image.</strong> Inject at runtime via
+        <code>docker secrets</code>, Kubernetes secrets, or — preferably — Workload
+        Identity / IAM Service Account binding when CloudPulse runs inside GCP.
+      </div>
+
+      <h2>What to delete from the mock when you're done</h2>
+      <ul>
+        <li>The <code>mock-gcp</code> service from <span class="path">docker-compose.yml</span> + the <code>mock_gcp_data</code> volume.</li>
+        <li>The <code>POST /admin/mutate</code> call inside <code>tasks.ingest_all</code> — your real cloud already drifts.</li>
+        <li>The <code>sync_optimization_events</code> task — replace with hooks from your IaC pipeline that write directly into the table.</li>
+      </ul>
+
+      <h2>Verifying the integration</h2>
+      <pre><code># 1. Resource counts should match what you see in `gcloud compute instances list`
+docker exec cco_postgres psql -U cco -d cco_db -c \
+  "SELECT resource_type, COUNT(*) FROM resources GROUP BY 1 ORDER BY 1;"
+
+# 2. Billing should reflect the export's net cost (not list)
+docker exec cco_postgres psql -U cco -d cco_db -c \
+  "SELECT date_trunc('month', date_day) AS m, SUM(total_cost)
+   FROM billing_data GROUP BY 1 ORDER BY 1 DESC LIMIT 3;"
+
+# 3. CCOA recs should reference real instance names
+docker exec cco_postgres psql -U cco -d cco_db -c \
+  "SELECT title, potential_savings FROM recommendations
+   WHERE status = 'new' ORDER BY potential_savings DESC LIMIT 5;"</code></pre>
+
+      <p>
+        Once these line up, the dashboards are looking at real numbers. Continue to
+        <a href="multi-cloud.html">AWS / Azure migration</a> for the abstraction pattern
+        that lets you support multiple clouds simultaneously.
+      </p>
+    </main>
+  </div>
+</body>
+</html>

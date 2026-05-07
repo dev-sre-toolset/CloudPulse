@@ -10,6 +10,7 @@ import MetricCard from '../../components/common/MetricCard'
 import LoadingSpinner from '../../components/common/LoadingSpinner'
 import ResourceDetailModal from '../../components/ResourceDetailModal'
 import TaskCreationModal from '../../components/TaskCreationModal'
+import CostTrendPanel from '../../components/CostTrendPanel'
 
 const fmt = (n) => n >= 1_000_000 ? `$${(n/1_000_000).toFixed(1)}M` : n >= 1_000 ? `$${(n/1_000).toFixed(0)}K` : `$${(n||0).toFixed(0)}`
 
@@ -286,6 +287,9 @@ export default function ExecutiveDashboard() {
         <MetricCard title="Regions Monitored"        icon={Globe}       value={regional_scorecard?.length ?? '—'}    sub="Active cloud regions"           color="info" />
       </div>
 
+      {/* Month-over-month cost trend + new infra panel */}
+      <CostTrendPanel months={14} />
+
       {/* Spend Forecast */}
       <div className="bg-surface-card border border-surface-border rounded-xl p-5">
         <h2 className="text-sm font-semibold text-white mb-4">Historical &amp; 12-Month Forecasted Cloud Spend</h2>
@@ -367,29 +371,53 @@ export default function ExecutiveDashboard() {
 
       {/* Regional Scorecard */}
       <div className="bg-surface-card border border-surface-border rounded-xl p-5">
-        <h2 className="text-sm font-semibold text-white mb-3">Regional Efficiency Scorecard</h2>
+        <h2 className="text-sm font-semibold text-white mb-1">Regional Efficiency Scorecard</h2>
+        <p className="text-xs text-gray-500 mb-3">
+          30-day spend, average daily network throughput, and total provisioned disk per region (broken down by category).
+        </p>
         <div className="overflow-x-auto">
           <table className="w-full text-xs">
             <thead>
               <tr className="text-gray-500 border-b border-surface-border">
                 <th className="text-left pb-2">Region</th>
                 <th className="text-right pb-2">30d Cost</th>
-                <th className="text-right pb-2">P95 Latency</th>
-                <th className="text-right pb-2">Cost / Player</th>
+                <th className="text-right pb-2">Avg Ingress (GB/day)</th>
+                <th className="text-right pb-2">Avg Egress (GB/day)</th>
+                <th className="text-right pb-2">Total Disk (GB)</th>
+                <th className="text-left pb-2 pl-4">Disk by Category</th>
               </tr>
             </thead>
             <tbody className="divide-y divide-surface-border">
-              {(regional_scorecard || []).map((r) => (
-                <tr key={r.region} className="hover:bg-surface-hover transition-colors">
-                  <td className="py-2 pr-4 text-white font-mono">{r.region}</td>
-                  <td className="py-2 pr-4 text-right text-white">{fmt(r.cost)}</td>
-                  <td className="py-2 pr-4 text-right font-mono"
-                    style={{ color: r.p95_latency_ms < 40 ? '#22c55e' : r.p95_latency_ms < 70 ? '#f59e0b' : '#ef4444' }}>
-                    {r.p95_latency_ms}ms
-                  </td>
-                  <td className="py-2 text-right font-mono text-gray-400">${r.cost_per_player?.toFixed(4)}</td>
-                </tr>
-              ))}
+              {(regional_scorecard || []).map((r) => {
+                const breakdown = r.disk_by_category || {}
+                const cats = Object.entries(breakdown).sort((a, b) => b[1] - a[1])
+                return (
+                  <tr key={r.region} className="hover:bg-surface-hover transition-colors">
+                    <td className="py-2 pr-4 text-white font-mono">{r.region}</td>
+                    <td className="py-2 pr-4 text-right text-white">{fmt(r.cost)}</td>
+                    <td className="py-2 pr-4 text-right font-mono text-sky-300">
+                      {(r.avg_ingress_gb_day ?? 0).toLocaleString()}
+                    </td>
+                    <td className="py-2 pr-4 text-right font-mono text-amber-300">
+                      {(r.avg_egress_gb_day ?? 0).toLocaleString()}
+                    </td>
+                    <td className="py-2 pr-4 text-right font-mono text-white">
+                      {(r.total_disk_gb ?? 0).toLocaleString()}
+                    </td>
+                    <td className="py-2 pl-4">
+                      <div className="flex flex-wrap gap-1">
+                        {cats.length === 0 && <span className="text-gray-600">—</span>}
+                        {cats.map(([cat, gb]) => (
+                          <span key={cat} className="text-[10px] bg-surface-hover border border-surface-border rounded px-1.5 py-0.5 text-gray-300">
+                            <span className="text-gray-500">{cat}:</span>{' '}
+                            <span className="font-mono">{gb.toLocaleString()} GB</span>
+                          </span>
+                        ))}
+                      </div>
+                    </td>
+                  </tr>
+                )
+              })}
             </tbody>
           </table>
         </div>

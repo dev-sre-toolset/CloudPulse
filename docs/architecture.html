@@ -1,0 +1,293 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>System architecture — CloudPulse docs</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="assets/styles.css">
+  <script src="https://cdn.jsdelivr.net/npm/mermaid@10/dist/mermaid.min.js"></script>
+  <script defer src="assets/site.js"></script>
+</head>
+<body>
+  <div class="app">
+    <aside class="sidebar">
+      <div class="brand">
+        <div class="logo">CP</div>
+        <div><span class="title">CloudPulse</span><span class="subtitle">Documentation</span></div>
+      </div>
+      <div class="section">Overview</div>
+      <nav><a href="index.html">Home</a></nav>
+      <div class="section">Architecture</div>
+      <nav>
+        <a href="architecture.html">System architecture</a>
+        <a href="data-flow.html">Data flow &amp; mutation</a>
+        <a href="ai-pipeline.html">AI pipeline (IIAA)</a>
+      </nav>
+      <div class="section">Code reference</div>
+      <nav><a href="modules.html">Module walkthrough</a></nav>
+      <div class="section">Cloud integration</div>
+      <nav>
+        <a href="gcp-integration.html">GCP integration</a>
+        <a href="multi-cloud.html">AWS / Azure migration</a>
+      </nav>
+    </aside>
+
+    <main class="main wide">
+      <div class="topbar">
+        <div class="breadcrumb">Architecture</div>
+      </div>
+
+      <h1>System architecture</h1>
+      <p class="lead">
+        Six containers, one shared Postgres, one shared Redis, one persisted
+        mock-cloud volume. Every dashboard number comes from one of these stores;
+        nothing is hard-coded in the React layer.
+      </p>
+
+      <h2>Container topology</h2>
+
+      <div class="diagram">
+        <pre class="mermaid">
+flowchart LR
+    subgraph Browser
+      U[User browser]
+    end
+
+    subgraph Frontend["Frontend container"]
+      FE["React 18 + Vite<br/>nginx :3000"]
+    end
+
+    subgraph Backend["Backend container"]
+      API["Flask API<br/>:5000"]
+    end
+
+    subgraph WorkerStack["Async workers"]
+      W["Celery worker"]
+      B["Celery beat"]
+    end
+
+    subgraph Stores["Stateful services"]
+      PG[("Postgres 17<br/>cco_db")]
+      RD[("Redis 7<br/>cache + broker")]
+    end
+
+    subgraph Mock["Mock-GCP container"]
+      M["Flask :8080"]
+      VOL[("/data/<br/>state.json")]
+    end
+
+    U -->|HTTPS| FE
+    FE -->|/v1/...| API
+    API --> PG
+    API --> RD
+    API -->|read| M
+
+    B -->|enqueues every 1h| RD
+    W -->|consumes| RD
+    W -->|writes resources, billing,<br/>recommendations, opt-events| PG
+    W -->|POST /admin/mutate<br/>then GETs| M
+    W -->|context cache| RD
+
+    M --- VOL
+        </pre>
+        <p class="caption">Six containers managed by a single docker-compose stack.</p>
+      </div>
+
+      <h2>Service responsibilities</h2>
+
+      <table>
+        <thead>
+          <tr>
+            <th>Container</th>
+            <th>Process</th>
+            <th>Owns</th>
+            <th>Talks to</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td><span class="pill brand">frontend</span></td>
+            <td>nginx + Vite-built React bundle</td>
+            <td>UI for three personas, role switching, AI assistant chat</td>
+            <td>backend (REST)</td>
+          </tr>
+          <tr>
+            <td><span class="pill brand">backend</span></td>
+            <td>Flask via Gunicorn</td>
+            <td>Auth (JWT), dashboard endpoints, CRUD on recommendations / tasks / users</td>
+            <td>postgres, redis, mock-gcp (read), Gemini (delegated to IIAA)</td>
+          </tr>
+          <tr>
+            <td><span class="pill brand">celery-worker</span></td>
+            <td>Celery prefork worker pool</td>
+            <td>Hourly ingestion, mutation trigger, agent runs (CCOA / SCA / IIAA cache build)</td>
+            <td>postgres, redis, mock-gcp (read + mutate), Gemini (cache create)</td>
+          </tr>
+          <tr>
+            <td><span class="pill brand">celery-beat</span></td>
+            <td>Celery beat scheduler</td>
+            <td>Cron-style enqueue of <code>ingest_all</code>, <code>refresh_context_cache</code></td>
+            <td>redis (broker only)</td>
+          </tr>
+          <tr>
+            <td><span class="pill warning">mock-gcp</span></td>
+            <td>Flask :8080</td>
+            <td>GCP-shaped REST endpoints + persisted state + mutation log + admin API</td>
+            <td>local JSON file in <code>/data</code></td>
+          </tr>
+          <tr>
+            <td><span class="pill muted">postgres</span></td>
+            <td>Postgres 17 alpine</td>
+            <td>Authoritative store for resources, billing, recommendations, optimisation events, users, tasks</td>
+            <td>—</td>
+          </tr>
+          <tr>
+            <td><span class="pill muted">redis</span></td>
+            <td>Redis 7 with auth</td>
+            <td>Celery broker + IIAA response cache + context-snapshot Redis cache</td>
+            <td>—</td>
+          </tr>
+        </tbody>
+      </table>
+
+      <h2>Where state lives</h2>
+
+      <div class="diagram">
+        <pre class="mermaid">
+flowchart LR
+    subgraph PG["Postgres — authoritative business state"]
+      direction TB
+      RES[resources]
+      BIL[billing_data]
+      REC[recommendations]
+      OPT[optimization_events]
+      SC[security_checks]
+      US[users]
+      TK[tasks]
+      ING[ingestion_log]
+    end
+
+    subgraph RD["Redis — ephemeral caches"]
+      direction TB
+      CB[Celery broker queue]
+      RC[IIAA response cache<br/>per persona+question, 6h]
+      SS[Context snapshots<br/>per role+slice, 1h]
+      CN[Gemini cache names<br/>per role+slice, 1h]
+    end
+
+    subgraph MG["Mock-GCP volume — simulated cloud truth"]
+      direction TB
+      ST[state.json:<br/>instances, billing,<br/>SQL, redis, GKE, ...]
+      ML[mutation_log<br/>append-only, 5000 events]
+    end
+
+    style PG fill:#1f2331,stroke:#6366f1
+    style RD fill:#1f2331,stroke:#fbbf24
+    style MG fill:#1f2331,stroke:#34d399
+        </pre>
+        <p class="caption">Three storage tiers, each with a distinct lifetime contract.</p>
+      </div>
+
+      <h3>Postgres — durable</h3>
+      <ul>
+        <li><strong>resources</strong> — every cloud resource (compute instance, SQL instance, GKE cluster, bucket, …) keyed by <code>resource_name</code>. Updated in place by ingestion tasks.</li>
+        <li><strong>billing_data</strong> — daily cost rows. Backfilled from <code>BILLING_HISTORY_START_DATE</code> (default <code>2025-03-01</code>) and appended hourly.</li>
+        <li><strong>recommendations</strong> — output of CCOA + SCA agents. Status flow: <code>new → in_progress → implemented | dismissed</code>.</li>
+        <li><strong>optimization_events</strong> — audit trail mirroring mock-gcp's mutation log. Drives the MoM cost panel.</li>
+        <li><strong>users</strong>, <strong>tasks</strong> — auth + workflow state.</li>
+      </ul>
+
+      <h3>Redis — short-lived</h3>
+      <ul>
+        <li><strong>Celery queue</strong> — task broker.</li>
+        <li><strong>IIAA response cache</strong> — keyed by <code>(persona, query-hash)</code>, 6 h TTL. Repeated chatbot questions skip Gemini entirely.</li>
+        <li><strong>Context snapshots</strong> — pre-built JSON per <code>(role, slice)</code>. Inline fallback when Gemini cache misses.</li>
+        <li><strong>Gemini cache names</strong> — pointers to live <code>CachedContent</code> objects. ~58 min TTL so we always rebuild before Gemini expires them.</li>
+      </ul>
+
+      <h3>Mock-GCP volume — simulated cloud</h3>
+      <ul>
+        <li><strong>state.json</strong> — every resource collection (instances, billing rows, GKE clusters with nested node pools, etc.). Survives container restarts.</li>
+        <li><strong>mutation_log</strong> — append-only event log; bounded at 5 000 entries (~7 months at hourly cadence). Read by <code>sync_optimization_events</code>.</li>
+      </ul>
+
+      <h2>Request flow — a representative read</h2>
+
+      <p>An Engineering Lead opens the dashboard. Here is what happens:</p>
+
+      <div class="diagram">
+        <pre class="mermaid">
+sequenceDiagram
+    participant U as Browser
+    participant FE as Frontend
+    participant API as Flask API
+    participant PG as Postgres
+    participant RD as Redis
+    participant IIAA as IIAA agent
+    participant G as Gemini
+
+    U->>FE: GET /techlead/dashboard
+    FE->>API: GET /v1/dashboard/techlead
+    API->>PG: SELECT recommendations, security_checks, resources
+    PG-->>API: rows
+    API-->>FE: JSON dashboard payload
+    FE->>API: GET /v1/dashboard/executive/cost-trend
+    API->>PG: SELECT billing_data + optimization_events
+    PG-->>API: rows
+    API-->>FE: monthly + new-infra detail
+    FE-->>U: rendered dashboard
+
+    Note over U,FE: User asks the AI assistant a question
+    U->>FE: POST /v1/query/submit
+    FE->>API: forward
+    API->>IIAA: answer(query, persona)
+    IIAA->>RD: response cache lookup
+    alt cache hit
+        RD-->>IIAA: cached markdown
+    else cache miss
+        IIAA->>G: stage 1 (flash-lite) parse
+        G-->>IIAA: brief + cache_slice
+        IIAA->>RD: load slice cache name + snapshot
+        IIAA->>G: stage 2 (pro) analyse
+        G-->>IIAA: JSON findings
+        IIAA->>G: stage 3 (flash-lite) format
+        G-->>IIAA: markdown
+        IIAA->>RD: store response (6h)
+    end
+    IIAA-->>API: markdown
+    API-->>FE: JSON
+    FE-->>U: rendered answer
+        </pre>
+        <p class="caption">Reads short-circuit on Redis where possible; Postgres is hit only for fresh data.</p>
+      </div>
+
+      <h2>Network &amp; ports (local dev)</h2>
+      <table>
+        <thead><tr><th>Service</th><th>Container port</th><th>Host port</th><th>Purpose</th></tr></thead>
+        <tbody>
+          <tr><td>frontend</td><td>80</td><td>3000</td><td>Browser entry</td></tr>
+          <tr><td>backend</td><td>5000</td><td>5000</td><td>REST API</td></tr>
+          <tr><td>mock-gcp</td><td>8080</td><td>8080</td><td>Simulated cloud</td></tr>
+          <tr><td>postgres</td><td>5432</td><td>5432</td><td><code>psql</code> direct access</td></tr>
+          <tr><td>redis</td><td>6379</td><td>6379</td><td>Inspection / Celery debugging</td></tr>
+        </tbody>
+      </table>
+
+      <div class="callout">
+        <strong>Production note.</strong> Postgres, redis and the mock should never be
+        exposed publicly. The dev <code>docker-compose.yml</code> binds them to host ports
+        for inspection only — wrap them in a private network for any deployed instance.
+      </div>
+
+      <h2>Where to read next</h2>
+      <ul>
+        <li><a href="data-flow.html">Data flow &amp; mutation</a> — what happens every hour, with sequence diagrams.</li>
+        <li><a href="ai-pipeline.html">AI pipeline</a> — the three Gemini stages and the five context slices in detail.</li>
+        <li><a href="modules.html">Module walkthrough</a> — file-by-file map.</li>
+      </ul>
+    </main>
+  </div>
+</body>
+</html>

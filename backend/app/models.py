@@ -160,3 +160,36 @@ class Task(db.Model):
 
     creator  = db.relationship("User", foreign_keys=[created_by],  lazy="joined")
     assignee = db.relationship("User", foreign_keys=[assigned_to], lazy="joined")
+
+
+class OptimizationEvent(db.Model):
+    """Audit row for any cloud-state change worth tracking on the MoM panel.
+
+    Two flavours:
+      * `kind` containing 'saving' or *_downgraded / *_scaled_down / orphan_*
+        → counts as realised optimisation savings (negative cost contribution).
+      * `kind` containing 'provisioned' / 'instance_started'
+        → counts as new infrastructure cost (positive cost contribution).
+
+    Sourced from the mock-gcp /admin/mutations log; in production this is
+    where you'd write rows whenever a recommendation moves to 'implemented'
+    or whenever the cloud asset feed reports a new resource.
+    """
+    __tablename__ = "optimization_events"
+    event_id        = db.Column(UUID(as_uuid=False), primary_key=True, default=_uuid)
+    client_id       = db.Column(UUID(as_uuid=False), db.ForeignKey("clients.client_id"), nullable=False)
+    occurred_at     = db.Column(db.DateTime, nullable=False)
+    kind            = db.Column(db.String(50), nullable=False)   # e.g. instance_provisioned, gke_pool_scaled_down
+    category        = db.Column(db.String(50))                   # compute, cache, kubernetes, storage, ...
+    resource_name   = db.Column(db.String(255))
+    region          = db.Column(db.String(100))
+    monthly_cost    = db.Column(db.Numeric(12, 4), default=0)    # > 0 for new infra
+    monthly_saving  = db.Column(db.Numeric(12, 4), default=0)    # > 0 for optimisation
+    payload_json    = db.Column(db.JSON, default=dict)
+    created_at      = db.Column(db.DateTime, default=datetime.utcnow)
+
+    __table_args__ = (
+        db.Index("idx_optevent_client_when", "client_id", "occurred_at"),
+        db.UniqueConstraint("client_id", "occurred_at", "kind", "resource_name",
+                             name="uq_optevent_dedupe"),
+    )

@@ -28,6 +28,7 @@ export const executiveApi = {
   getServiceBreakdown: (params) => api.get('/v1/dashboard/executive/service-breakdown', { params }),
   getSavings:          ()       => api.get('/v1/dashboard/executive/savings'),
   getSecurity:         ()       => api.get('/v1/dashboard/executive/security'),
+  getCostTrend:        (months = 14) => api.get('/v1/dashboard/executive/cost-trend', { params: { months } }),
 }
 
 export const techleadApi = {

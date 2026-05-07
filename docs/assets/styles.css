@@ -1,0 +1,450 @@
+/* ──────────────────────────────────────────────────────────────────────────
+   CCO Platform docs — shared theme
+   Single CSS file used by every page. Designed to feel like the live app:
+   dark surfaces, indigo accents, monospace highlights for identifiers.
+   ────────────────────────────────────────────────────────────────────────── */
+
+:root {
+  --surface:        #0e0f14;
+  --surface-card:   #1a1d27;
+  --surface-hover:  #20232f;
+  --surface-border: #2a2d3a;
+  --brand:          #6366f1;
+  --brand-light:    #818cf8;
+  --brand-dark:     #4f46e5;
+  --success:        #34d399;
+  --warning:        #fbbf24;
+  --danger:         #f87171;
+  --info:           #60a5fa;
+  --text:           #e5e7eb;
+  --text-muted:     #9ca3af;
+  --text-dim:       #6b7280;
+  --code-bg:        #0a0b10;
+  --max-content:    980px;
+}
+
+* { box-sizing: border-box; }
+
+html, body {
+  margin: 0;
+  padding: 0;
+  background: var(--surface);
+  color: var(--text);
+  font-family: 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+  font-size: 15px;
+  line-height: 1.6;
+  -webkit-font-smoothing: antialiased;
+}
+
+a {
+  color: var(--brand-light);
+  text-decoration: none;
+  border-bottom: 1px dashed transparent;
+  transition: border-color .15s;
+}
+a:hover { border-bottom-color: var(--brand-light); }
+
+code, pre, .mono {
+  font-family: 'JetBrains Mono', ui-monospace, 'SF Mono', Menlo, Consolas, monospace;
+  font-size: 13px;
+}
+
+code {
+  background: var(--surface-hover);
+  border: 1px solid var(--surface-border);
+  padding: 1px 5px;
+  border-radius: 4px;
+  color: var(--brand-light);
+  font-size: 12.5px;
+}
+
+pre {
+  background: var(--code-bg);
+  border: 1px solid var(--surface-border);
+  border-radius: 8px;
+  padding: 16px 18px;
+  overflow-x: auto;
+  margin: 18px 0;
+  font-size: 12.5px;
+  line-height: 1.55;
+}
+pre code {
+  background: transparent;
+  border: 0;
+  padding: 0;
+  color: var(--text);
+  font-size: inherit;
+}
+
+/* ── Layout ────────────────────────────────────────────────────────────── */
+
+.app {
+  display: grid;
+  grid-template-columns: 260px 1fr;
+  min-height: 100vh;
+}
+
+.sidebar {
+  background: var(--surface-card);
+  border-right: 1px solid var(--surface-border);
+  padding: 24px 0;
+  position: sticky;
+  top: 0;
+  height: 100vh;
+  overflow-y: auto;
+}
+.sidebar .brand {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 0 22px 18px;
+  border-bottom: 1px solid var(--surface-border);
+  margin-bottom: 14px;
+}
+.sidebar .brand .logo {
+  width: 28px;
+  height: 28px;
+  background: linear-gradient(135deg, var(--brand), var(--brand-dark));
+  border-radius: 6px;
+  display: grid;
+  place-items: center;
+  color: white;
+  font-weight: 700;
+  font-size: 12px;
+  letter-spacing: 0.5px;
+}
+.sidebar .brand .title {
+  font-weight: 700;
+  font-size: 14px;
+  letter-spacing: 0.3px;
+}
+.sidebar .brand .subtitle {
+  display: block;
+  font-size: 10.5px;
+  color: var(--text-dim);
+  font-weight: 500;
+  margin-top: 1px;
+  text-transform: uppercase;
+  letter-spacing: 1px;
+}
+
+.sidebar .section {
+  padding: 12px 22px 6px;
+  font-size: 10px;
+  text-transform: uppercase;
+  letter-spacing: 1.4px;
+  color: var(--text-dim);
+  font-weight: 600;
+}
+
+.sidebar nav a {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 8px 22px;
+  color: var(--text-muted);
+  font-size: 13.5px;
+  font-weight: 500;
+  border-bottom: 0;
+  transition: background .15s, color .15s;
+}
+.sidebar nav a:hover {
+  background: var(--surface-hover);
+  color: var(--text);
+}
+.sidebar nav a.active {
+  background: rgba(99, 102, 241, 0.12);
+  color: var(--brand-light);
+  border-left: 3px solid var(--brand);
+  padding-left: 19px;
+}
+
+.main {
+  padding: 36px 56px 80px;
+  max-width: var(--max-content);
+}
+.main.wide {
+  max-width: none;
+  padding-right: 56px;
+}
+
+/* ── Headings ──────────────────────────────────────────────────────────── */
+
+h1 {
+  font-size: 30px;
+  font-weight: 700;
+  margin: 0 0 6px;
+  letter-spacing: -0.5px;
+  color: white;
+}
+h1 + .lead {
+  color: var(--text-muted);
+  font-size: 16px;
+  margin: 0 0 32px;
+  max-width: 760px;
+}
+
+h2 {
+  font-size: 22px;
+  font-weight: 600;
+  margin: 44px 0 14px;
+  color: white;
+  scroll-margin-top: 24px;
+}
+
+h3 {
+  font-size: 16px;
+  font-weight: 600;
+  margin: 28px 0 10px;
+  color: var(--text);
+}
+
+h4 {
+  font-size: 14px;
+  font-weight: 600;
+  margin: 18px 0 6px;
+  color: var(--text);
+  text-transform: uppercase;
+  letter-spacing: 0.6px;
+}
+
+p { margin: 10px 0 16px; }
+
+ul, ol { margin: 10px 0 18px; padding-left: 22px; }
+li { margin: 4px 0; }
+li::marker { color: var(--text-dim); }
+
+hr {
+  border: 0;
+  border-top: 1px solid var(--surface-border);
+  margin: 38px 0;
+}
+
+/* ── Cards ─────────────────────────────────────────────────────────────── */
+
+.card {
+  background: var(--surface-card);
+  border: 1px solid var(--surface-border);
+  border-radius: 12px;
+  padding: 18px 22px;
+  margin: 14px 0;
+}
+.card.tight { padding: 14px 18px; }
+
+.card-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(240px, 1fr));
+  gap: 14px;
+  margin: 16px 0 26px;
+}
+.card-grid .card {
+  margin: 0;
+  display: flex;
+  flex-direction: column;
+}
+.card-grid .card h3 {
+  margin: 0 0 6px;
+  font-size: 15px;
+}
+.card-grid .card p {
+  color: var(--text-muted);
+  font-size: 13px;
+  margin: 0;
+  flex: 1;
+}
+.card-grid .card .meta {
+  margin-top: 12px;
+  font-size: 11px;
+  color: var(--brand-light);
+  font-weight: 600;
+  letter-spacing: 0.3px;
+}
+
+/* ── Callouts ──────────────────────────────────────────────────────────── */
+
+.callout {
+  border-left: 3px solid var(--brand);
+  background: rgba(99, 102, 241, 0.06);
+  padding: 14px 18px;
+  border-radius: 0 8px 8px 0;
+  margin: 18px 0;
+  font-size: 14px;
+}
+.callout.warn   { border-color: var(--warning); background: rgba(251, 191, 36, 0.06); }
+.callout.danger { border-color: var(--danger);  background: rgba(248, 113, 113, 0.06); }
+.callout.good   { border-color: var(--success); background: rgba(52, 211, 153, 0.06); }
+.callout strong { color: white; }
+
+/* ── Tables ────────────────────────────────────────────────────────────── */
+
+table {
+  width: 100%;
+  border-collapse: collapse;
+  margin: 18px 0;
+  font-size: 13px;
+}
+th, td {
+  text-align: left;
+  padding: 10px 14px;
+  border-bottom: 1px solid var(--surface-border);
+  vertical-align: top;
+}
+th {
+  font-weight: 600;
+  font-size: 11px;
+  text-transform: uppercase;
+  letter-spacing: 0.5px;
+  color: var(--text-dim);
+  background: var(--surface-hover);
+}
+tbody tr:hover { background: var(--surface-hover); }
+td code { font-size: 12px; }
+
+/* ── Badges / pills ────────────────────────────────────────────────────── */
+
+.pill {
+  display: inline-block;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 500;
+  border: 1px solid;
+  margin: 0 4px 4px 0;
+}
+.pill.brand   { color: var(--brand-light); border-color: rgba(99,102,241,.4); background: rgba(99,102,241,.08); }
+.pill.success { color: var(--success);     border-color: rgba(52,211,153,.4); background: rgba(52,211,153,.08); }
+.pill.warning { color: var(--warning);     border-color: rgba(251,191,36,.4); background: rgba(251,191,36,.08); }
+.pill.danger  { color: var(--danger);      border-color: rgba(248,113,113,.4); background: rgba(248,113,113,.08); }
+.pill.info    { color: var(--info);        border-color: rgba(96,165,250,.4); background: rgba(96,165,250,.08); }
+.pill.muted   { color: var(--text-muted);  border-color: var(--surface-border); background: var(--surface-hover); }
+
+/* ── Mermaid containers ────────────────────────────────────────────────── */
+
+.diagram {
+  background: var(--surface-card);
+  border: 1px solid var(--surface-border);
+  border-radius: 12px;
+  padding: 20px;
+  margin: 20px 0;
+  overflow-x: auto;
+  text-align: center;
+}
+.diagram .caption {
+  text-align: center;
+  font-size: 12px;
+  color: var(--text-dim);
+  margin-top: 12px;
+  font-style: italic;
+}
+
+/* mermaid theme tweaks */
+.mermaid { display: inline-block; }
+
+/* ── File path inline ──────────────────────────────────────────────────── */
+
+.path {
+  font-family: 'JetBrains Mono', monospace;
+  background: var(--surface-hover);
+  color: var(--text);
+  padding: 2px 6px;
+  border-radius: 4px;
+  font-size: 12px;
+  border: 1px solid var(--surface-border);
+}
+
+/* ── Page header / breadcrumb ──────────────────────────────────────────── */
+
+.topbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-bottom: 28px;
+}
+.breadcrumb {
+  font-size: 12px;
+  color: var(--text-dim);
+  text-transform: uppercase;
+  letter-spacing: 1.2px;
+}
+.topbar .repo-link {
+  font-size: 12px;
+  color: var(--text-muted);
+}
+
+/* ── Hero (index page) ─────────────────────────────────────────────────── */
+
+.hero {
+  padding: 28px 0 18px;
+  border-bottom: 1px solid var(--surface-border);
+  margin-bottom: 32px;
+}
+.hero h1 {
+  font-size: 38px;
+  margin-bottom: 10px;
+  background: linear-gradient(120deg, white 30%, var(--brand-light) 100%);
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
+}
+.hero p.lead { font-size: 17px; max-width: 720px; }
+.hero .stack {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 18px;
+}
+
+/* ── Two-column layout for code + commentary ───────────────────────────── */
+
+.split {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 18px;
+  align-items: start;
+}
+.split pre { margin: 0; }
+
+/* ── Steps list (numbered procedure) ───────────────────────────────────── */
+
+ol.steps {
+  counter-reset: step;
+  list-style: none;
+  padding: 0;
+  margin: 18px 0;
+}
+ol.steps > li {
+  counter-increment: step;
+  position: relative;
+  padding-left: 44px;
+  margin-bottom: 18px;
+}
+ol.steps > li::before {
+  content: counter(step);
+  position: absolute;
+  left: 0;
+  top: -2px;
+  width: 30px;
+  height: 30px;
+  border-radius: 50%;
+  background: var(--brand);
+  color: white;
+  font-weight: 700;
+  display: grid;
+  place-items: center;
+  font-size: 13px;
+}
+
+/* ── Responsive ────────────────────────────────────────────────────────── */
+
+@media (max-width: 900px) {
+  .app { grid-template-columns: 1fr; }
+  .sidebar {
+    position: static;
+    height: auto;
+    border-right: 0;
+    border-bottom: 1px solid var(--surface-border);
+  }
+  .main { padding: 24px; }
+  .split { grid-template-columns: 1fr; }
+  .hero h1 { font-size: 28px; }
+}

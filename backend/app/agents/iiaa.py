@@ -36,8 +36,34 @@ log = logging.getLogger(__name__)
 CACHE_TTL_SECONDS    = 3600
 RESPONSE_CACHE_TTL   = 21600       # 6h — each hit saves 1 RPD unit
 REDIS_KEY_CACHE_NAME = "iiaa:cache:{}:gemini_name:{}"
+REDIS_KEY_SLICE_NAME = "iiaa:cache:{}:slice:{}:{}"     # client / role / slice → gemini cache name
 REDIS_KEY_SNAPSHOT   = "iiaa:cache:{}:snapshot:{}"
+REDIS_KEY_SLICE_SNAP = "iiaa:cache:{}:snapshot:{}:{}"  # client / role / slice → JSON
 REDIS_KEY_RESPONSE   = "iiaa:resp:{}:{}:{}"
+
+# ── Cache slices ────────────────────────────────────────────────────────────
+# The full infrastructure snapshot is ~30 KB. For most questions only one
+# section is relevant, so we slice it and let Gemini cache each slice
+# separately (~5-10 KB each). Stage 1 picks the slice; stage 2 loads it.
+# If the free-tier cache quota is hit, the per-slice cache create silently
+# fails and we fall back to inline slice → comprehensive cache → comprehensive
+# inline. The slice list intentionally stays small: more slices = more cache
+# create RPD burned per refresh.
+
+CACHE_SLICES = ("billing", "recommendations", "infra", "insights", "comprehensive")
+DEFAULT_SLICE = "comprehensive"
+
+# Map intent → slice. Stage 1 returns an `intent` string; we look it up here
+# (with sensible fallback to `comprehensive` for anything unrecognised).
+INTENT_TO_SLICE = {
+    "cost_analysis":   "billing",
+    "forecasting":     "billing",
+    "rightsizing":     "infra",
+    "architecture":    "infra",
+    "reliability":     "infra",
+    "security":        "insights",
+    "general":         "comprehensive",
+}
 
 # ── In-process rate limit state ───────────────────────────────────────────────
 # Gemini 2.5 Flash free tier: 5 RPM, 20 RPD.
@@ -180,12 +206,19 @@ Output schema:
   "refined_query": "<question rephrased with precise GCP / infrastructure terminology, abbreviations expanded>",
   "intent": "cost_analysis | security | rightsizing | forecasting | reliability | architecture | general",
   "focus_areas": ["compute" | "kubernetes" | "database" | "cache" | "storage" | "network" | "billing" | "security"],
+  "cache_slice": "billing | recommendations | infra | insights | comprehensive",
   "clarifying_questions": ["<specific, context-aware question>", ...],
   "assumptions": ["<assumption you are making to answer>", ...],
   "is_trivial": false
 }}
 
 Rules:
+- `cache_slice` selects the smallest infra-context slice that can answer:
+  * `billing` for cost trends, MoM, forecast, spend questions
+  * `recommendations` for "what should I do" / open-recs questions
+  * `infra` for resource-by-resource queries (which VMs, which clusters, etc.)
+  * `insights` for security posture, IRS, compliance, top-line summaries
+  * `comprehensive` only if the question genuinely spans multiple slices
 - `clarifying_questions`: list 1-3 questions if the query is ambiguous, otherwise [].
 - `assumptions`: list up to 2 assumptions if needed, otherwise [].
 - `is_trivial`: true only if the question can be answered from a single metric (e.g. "what is MTD spend") without analysis.
@@ -652,75 +685,166 @@ class IIAAAgent:
             **extended,
         }, indent=2)
 
+    # ── Slice builders ────────────────────────────────────────────────────────
+    # The full snapshot is large. Most user questions only need one slice.
+    # Each slice returns a JSON string ≤ ~10 KB so we fit comfortably under
+    # Gemini's CachedContent minimum-token thresholds AND save tokens on the
+    # per-question call.
+
+    def _build_slice_snapshot(self, role: str, slice_name: str) -> str:
+        """Return a JSON snapshot for a single slice. Falls back to the full
+        snapshot if the slice key is unknown."""
+        full = json.loads(self._build_context_snapshot(role=role))
+
+        if slice_name == "billing":
+            keys = ("company", "cloud_provider", "as_of", "billing")
+        elif slice_name == "recommendations":
+            keys = ("company", "cloud_provider", "as_of", "recommendations",
+                    "savings_by_category")
+        elif slice_name == "infra":
+            keys = ("company", "cloud_provider", "as_of", "compute",
+                    "databases", "caches", "kubernetes", "network", "storage",
+                    "gke_clusters")
+        elif slice_name == "insights":
+            # IRS + critical/high findings + top-3 recs + savings rollup.
+            insights = {
+                "company":          full.get("company"),
+                "cloud_provider":   full.get("cloud_provider"),
+                "as_of":            full.get("as_of"),
+                "security":         full.get("security"),
+                "top_recommendations": (full.get("recommendations") or [])[:5],
+                "savings_by_category": full.get("savings_by_category"),
+                "billing_summary":  {
+                    k: (full.get("billing") or {}).get(k)
+                    for k in ("mtd_spend_usd", "total_projected_annual_savings_usd")
+                },
+            }
+            return json.dumps(insights, indent=2)
+        else:
+            # comprehensive — return the whole thing (already trimmed elsewhere)
+            return json.dumps(full, indent=2)
+
+        sliced = {k: full[k] for k in keys if k in full}
+        return json.dumps(sliced, indent=2)
+
+
     # ── Celery: build and cache snapshots per role ────────────────────────────
 
     def build_and_store_cache(self):
         """
-        Hourly Celery task:
-          1. Build fresh snapshot from DB + GCP mock → store in Redis (always)
-          2. Create/refresh Gemini CachedContent → context pre-processed once by Gemini
-             Subsequent queries reference the cache name: only question tokens are sent.
-          3. Store cache name in Redis so Flask workers can use it.
+        Hourly Celery task — produces:
+          1. A Redis snapshot per (role, slice) so inline mode always has a
+             prebuilt context blob (no DB round-trip per query).
+          2. A Gemini CachedContent per (role, slice) so most questions hit a
+             pre-paid context cache and only pay for the question tokens.
+          3. A comprehensive (role, "comprehensive") cache as the fallback for
+             questions stage 1 can't classify, OR if a per-slice cache create
+             fails (free-tier cache count limits, etc.).
+
+        On free-tier quota exhaustion: per-slice cache creates fail silently
+        and `_stage2_analyse` will fall through to inline-slice → comprehensive
+        cache → comprehensive inline → giving up.
         """
         r    = get_redis()
         genai = _get_gemini_client()
 
         for role in ("executive", "techlead", "devops"):
-            snapshot = self._build_context_snapshot(role=role)
+            full_snapshot = self._build_context_snapshot(role=role)
             r.setex(
                 REDIS_KEY_SNAPSHOT.format(self.client_id, role),
                 CACHE_TTL_SECONDS + 600,
-                snapshot,
+                full_snapshot,
             )
-            log.info("IIAA: snapshot stored in Redis for role=%s (%d bytes)", role, len(snapshot))
+
+            # ── Per-slice Redis snapshots (always built, cheap) ─────────
+            slice_snaps = {}
+            for slice_name in CACHE_SLICES:
+                snap = (full_snapshot if slice_name == "comprehensive"
+                        else self._build_slice_snapshot(role, slice_name))
+                slice_snaps[slice_name] = snap
+                r.setex(
+                    REDIS_KEY_SLICE_SNAP.format(self.client_id, role, slice_name),
+                    CACHE_TTL_SECONDS + 600,
+                    snap,
+                )
+            log.info(
+                "IIAA: snapshots stored for role=%s — sizes: %s",
+                role,
+                {k: len(v) for k, v in slice_snaps.items()},
+            )
 
             if not genai:
                 continue
 
-            # Respect RPD budget — cache creation costs 1 RPD per role
-            if not _rate_limit_ok():
-                log.warning("IIAA: RPD/RPM budget tight, skipping cache creation for role=%s", role)
-                continue
+            # ── Per-slice Gemini caches ─────────────────────────────────
+            # Try them in priority order — comprehensive last so even if the
+            # quota cap kicks in mid-way we still have the most-used slices
+            # cached.
+            slice_priority = ("billing", "infra", "recommendations", "insights", "comprehensive")
+            for slice_name in slice_priority:
+                if not _rate_limit_ok(needed=1):
+                    log.warning(
+                        "IIAA: RPD/RPM tight, skipping cache create for %s/%s",
+                        role, slice_name,
+                    )
+                    break
 
-            system_prompt   = _STAGE2_PROMPTS[role]
-            system_content  = (
-                f"{system_prompt}\n\n"
-                f"INFRASTRUCTURE CONTEXT (live data as of {datetime.utcnow().strftime('%Y-%m-%d %H:%M')} UTC):\n"
-                f"{snapshot[:30000]}"
-            )
+                system_prompt  = _STAGE2_PROMPTS[role]
+                system_content = (
+                    f"{system_prompt}\n\n"
+                    f"INFRASTRUCTURE CONTEXT (slice='{slice_name}', "
+                    f"as of {datetime.utcnow().strftime('%Y-%m-%d %H:%M')} UTC):\n"
+                    f"{slice_snaps[slice_name][:30000]}"
+                )
 
-            # Delete stale Gemini cache before creating a fresh one
-            old_name = r.get(REDIS_KEY_CACHE_NAME.format(self.client_id, role))
-            if old_name:
+                # Drop the previous version of this slice cache.
+                key = REDIS_KEY_SLICE_NAME.format(self.client_id, role, slice_name)
+                old_name = r.get(key)
+                if old_name:
+                    try:
+                        stale = genai.caching.CachedContent.get(old_name)
+                        stale.delete()
+                    except Exception:
+                        pass
+
                 try:
-                    stale = genai.caching.CachedContent.get(old_name)
-                    stale.delete()
-                    log.info("IIAA: deleted stale Gemini cache for role=%s", role)
-                except Exception:
-                    pass  # already expired or never existed
-
-            try:
-                _record_request()
-                # Cache against the PRO model — stage 2 is the only call that
-                # consumes the ~30 KB infrastructure snapshot.
-                cache = genai.caching.CachedContent.create(
-                    model=f"models/{Config.GEMINI_MODEL_PRO}",
-                    display_name=f"cco-{role}-{self.client_id[:8]}",
-                    system_instruction=system_content,
-                    ttl=timedelta(seconds=CACHE_TTL_SECONDS),
-                )
-                # Store with slightly shorter TTL so we rebuild before Gemini expires it
-                r.setex(
-                    REDIS_KEY_CACHE_NAME.format(self.client_id, role),
-                    CACHE_TTL_SECONDS - 120,
-                    cache.name,
-                )
-                log.info("IIAA: Gemini context cache created for role=%s → %s", role, cache.name)
-            except Exception as e:
-                log.info(
-                    "IIAA: Gemini context caching unavailable for role=%s (%s) — inline mode active",
-                    role, e,
-                )
+                    _record_request()
+                    cache = genai.caching.CachedContent.create(
+                        model=f"models/{Config.GEMINI_MODEL_PRO}",
+                        display_name=f"cco-{role}-{slice_name}-{self.client_id[:8]}",
+                        system_instruction=system_content,
+                        ttl=timedelta(seconds=CACHE_TTL_SECONDS),
+                    )
+                    r.setex(key, CACHE_TTL_SECONDS - 120, cache.name)
+                    # Maintain the legacy single-cache key pointing at the
+                    # comprehensive slice for backward compat.
+                    if slice_name == "comprehensive":
+                        r.setex(
+                            REDIS_KEY_CACHE_NAME.format(self.client_id, role),
+                            CACHE_TTL_SECONDS - 120, cache.name,
+                        )
+                    log.info(
+                        "IIAA: Gemini cache created for %s/%s → %s",
+                        role, slice_name, cache.name,
+                    )
+                except Exception as e:
+                    msg = str(e).lower()
+                    if "minimum" in msg and "token" in msg:
+                        log.info(
+                            "IIAA: slice %s/%s too small for Gemini cache (%s) — inline only",
+                            role, slice_name, e,
+                        )
+                    elif "quota" in msg or "limit" in msg:
+                        log.warning(
+                            "IIAA: cache quota hit at %s/%s (%s) — stopping further creates",
+                            role, slice_name, e,
+                        )
+                        break
+                    else:
+                        log.info(
+                            "IIAA: cache create failed for %s/%s (%s) — inline fallback active",
+                            role, slice_name, e,
+                        )
 
     # ── Flask: synchronous query answering ───────────────────────────────────
 
@@ -821,58 +945,93 @@ class IIAAAgent:
         return self._parse_json(text, stage_label="stage1")
 
     def _stage2_analyse(self, brief: dict, persona: str) -> dict | None:
-        """PRO — heavy analysis over the full infra context snapshot."""
+        """PRO — heavy analysis. Tries the slice cache the input router asked
+        for first, then per-slice inline, then comprehensive cache, then
+        comprehensive inline. Each fallback step is logged so cache misses are
+        debuggable.
+        """
         genai = _get_gemini_client()
         redis = get_redis()
 
         system_prompt = _STAGE2_PROMPTS.get(persona, _STAGE2_ANALYSE_TECHLEAD)
 
-        # Prefer the Gemini CachedContent we created against the pro model;
-        # otherwise inline the Redis snapshot (or build one live).
-        cache_name = redis.get(REDIS_KEY_CACHE_NAME.format(self.client_id, persona))
+        # Pick the slice — stage 1's classifier output, with intent fallback.
+        slice_name = brief.get("cache_slice")
+        if slice_name not in CACHE_SLICES:
+            slice_name = INTENT_TO_SLICE.get(brief.get("intent", "general"), DEFAULT_SLICE)
 
         user_content = (
             f"Refined question: {brief.get('refined_query') or brief.get('raw_query', '')}\n"
             f"Intent: {brief.get('intent', 'general')}\n"
-            f"Focus areas: {', '.join(brief.get('focus_areas', []) or ['general'])}\n\n"
+            f"Focus areas: {', '.join(brief.get('focus_areas', []) or ['general'])}\n"
+            f"Selected context slice: {slice_name}\n\n"
             "Produce the JSON findings now."
         )
 
-        if cache_name:
-            try:
-                _record_request()
-                model = genai.GenerativeModel.from_cached_content(cached_content=cache_name)
-                log.info("IIAA: stage2 using Gemini context cache (persona=%s)", persona)
-                result = model.generate_content(user_content)
-                return self._parse_json(result.text, stage_label="stage2")
-            except Exception as e:
-                if "404" in str(e) or "not found" in str(e).lower():
-                    # cache expired — drop it, fall through to inline
-                    redis.delete(REDIS_KEY_CACHE_NAME.format(self.client_id, persona))
-                    log.info("IIAA: stage2 cache expired, inlining snapshot")
-                elif _is_rate_limit_error(e):
-                    log.warning("IIAA: stage2 rate limited (%s) — aborting pipeline", e)
-                    return None
-                else:
-                    log.warning("IIAA: stage2 cached call failed (%s) — falling to inline", e)
+        # ── Attempt order: (slice cache, slice inline, comp cache, comp inline) ─
+        attempts = [
+            ("cache",  REDIS_KEY_SLICE_NAME.format(self.client_id, persona, slice_name),
+                       REDIS_KEY_SLICE_SNAP.format(self.client_id, persona, slice_name)),
+            ("inline", None,
+                       REDIS_KEY_SLICE_SNAP.format(self.client_id, persona, slice_name)),
+        ]
+        if slice_name != DEFAULT_SLICE:
+            attempts += [
+                ("cache",  REDIS_KEY_SLICE_NAME.format(self.client_id, persona, DEFAULT_SLICE),
+                           REDIS_KEY_SNAPSHOT.format(self.client_id, persona)),
+                ("inline", None, REDIS_KEY_SNAPSHOT.format(self.client_id, persona)),
+            ]
+        else:
+            # Already on comprehensive — also fall back to legacy single-cache key.
+            attempts += [
+                ("cache",  REDIS_KEY_CACHE_NAME.format(self.client_id, persona),
+                           REDIS_KEY_SNAPSHOT.format(self.client_id, persona)),
+                ("inline", None, REDIS_KEY_SNAPSHOT.format(self.client_id, persona)),
+            ]
 
-        snapshot = redis.get(REDIS_KEY_SNAPSHOT.format(self.client_id, persona)) \
-            or self._build_context_snapshot(role=persona)
-
-        system_instruction = (
-            f"{system_prompt}\n\n"
-            f"INFRASTRUCTURE CONTEXT (authoritative — use exact figures):\n"
-            f"{snapshot[:30000]}"
-        )
-        text = self._generate(
-            model_name=Config.GEMINI_MODEL_PRO,
-            system_instruction=system_instruction,
-            user_content=user_content,
-            stage_label="stage2",
-        )
-        if not text:
-            return None
-        return self._parse_json(text, stage_label="stage2")
+        for mode, cache_key, snap_key in attempts:
+            if mode == "cache":
+                cache_name = redis.get(cache_key)
+                if not cache_name:
+                    continue
+                try:
+                    _record_request()
+                    model = genai.GenerativeModel.from_cached_content(cached_content=cache_name)
+                    log.info("IIAA: stage2 using cache key=%s (slice=%s)", cache_key, slice_name)
+                    result = model.generate_content(user_content)
+                    return self._parse_json(result.text, stage_label="stage2")
+                except Exception as e:
+                    if "404" in str(e) or "not found" in str(e).lower():
+                        redis.delete(cache_key)
+                        log.info("IIAA: stage2 cache %s expired, falling through", cache_key)
+                        continue
+                    if _is_rate_limit_error(e):
+                        log.warning("IIAA: stage2 rate limited (%s)", e)
+                        return None
+                    log.warning("IIAA: stage2 cache call failed (%s) — next fallback", e)
+                    continue
+            else:
+                # inline mode
+                snapshot = redis.get(snap_key)
+                if not snapshot:
+                    snapshot = (self._build_slice_snapshot(persona, slice_name)
+                                if snap_key.endswith(slice_name)
+                                else self._build_context_snapshot(role=persona))
+                system_instruction = (
+                    f"{system_prompt}\n\n"
+                    f"INFRASTRUCTURE CONTEXT (slice='{slice_name}', "
+                    "authoritative — use exact figures):\n"
+                    f"{snapshot[:30000]}"
+                )
+                text = self._generate(
+                    model_name=Config.GEMINI_MODEL_PRO,
+                    system_instruction=system_instruction,
+                    user_content=user_content,
+                    stage_label=f"stage2-inline-{slice_name}",
+                )
+                if text:
+                    return self._parse_json(text, stage_label="stage2")
+        return None
 
     def _stage3_format(self, original_query: str, brief: dict,
                        findings: dict, persona: str) -> str | None:

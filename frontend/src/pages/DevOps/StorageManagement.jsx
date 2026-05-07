@@ -15,6 +15,47 @@ const CLASS_COLORS = {
   ARCHIVE:  '#10b981',
 }
 
+// ── Recommended-action cell ─────────────────────────────────────────────────
+// Storage savings are non-obvious — a row that reads "$240 / yr savings" is
+// useless without "WHY". This cell pulls from the `top_rec*` fields the
+// backend already attaches via _rec_summary on every resource: title becomes
+// the headline, description renders in a hover tooltip with the CLI steps.
+function ActionCell({ row }) {
+  const action = row.top_rec
+  if (!action) {
+    return <span className="text-xs text-gray-600">No action — already optimal</span>
+  }
+  const steps = row.top_rec_steps || []
+  const desc  = row.top_rec_description
+  return (
+    <div className="relative group/act inline-flex max-w-[20rem]">
+      <span className="text-xs text-amber-300 truncate cursor-help border-b border-dashed border-amber-700/50">
+        {action}
+      </span>
+      <div className="invisible group-hover/act:visible opacity-0 group-hover/act:opacity-100 transition-opacity
+                      absolute right-0 top-6 z-30 w-96
+                      bg-surface border border-surface-border rounded-lg shadow-2xl p-3 text-left">
+        <p className="text-xs font-semibold text-white mb-1">{action}</p>
+        {desc && (
+          <p className="text-xs text-gray-400 leading-snug mb-2 whitespace-pre-line">
+            {desc.replace(/\*\*/g, '')}
+          </p>
+        )}
+        {steps.length > 0 && (
+          <>
+            <p className="text-[11px] uppercase tracking-wide text-gray-500 mb-1">Steps</p>
+            <ol className="space-y-1 list-decimal list-inside">
+              {steps.map((s, i) => (
+                <li key={i} className="text-xs text-gray-300 font-mono break-words">{s.replace(/`/g, '')}</li>
+              ))}
+            </ol>
+          </>
+        )}
+      </div>
+    </div>
+  )
+}
+
 export default function StorageManagement() {
   const { data, isLoading } = useQuery({
     queryKey: ['devops-services'],
@@ -101,9 +142,9 @@ export default function StorageManagement() {
       </div>
 
       {/* Buckets table */}
-      <div className="bg-surface-card border border-surface-border rounded-xl overflow-hidden">
+      <div className="bg-surface-card border border-surface-border rounded-xl overflow-visible">
         <h3 className="text-sm font-semibold text-white p-4 border-b border-surface-border">Buckets (top by cost)</h3>
-        <div className="overflow-x-auto">
+        <div className="overflow-x-auto overflow-y-visible">
           <table className="w-full text-sm">
             <thead className="bg-surface-hover text-xs text-gray-500 uppercase">
               <tr>
@@ -114,6 +155,7 @@ export default function StorageManagement() {
                 <th className="px-4 py-2 text-left">Lifecycle</th>
                 <th className="px-4 py-2 text-right">$/mo</th>
                 <th className="px-4 py-2 text-right">Savings</th>
+                <th className="px-4 py-2 text-left">Recommended Action</th>
               </tr>
             </thead>
             <tbody>
@@ -136,6 +178,7 @@ export default function StorageManagement() {
                   </td>
                   <td className="px-4 py-2 text-right text-gray-300">{fmt(b.monthlyCost)}</td>
                   <td className="px-4 py-2 text-right text-success font-semibold">{b.total_savings ? fmt(b.total_savings) : '—'}</td>
+                  <td className="px-4 py-2"><ActionCell row={b} /></td>
                 </tr>
               ))}
             </tbody>
@@ -144,14 +187,14 @@ export default function StorageManagement() {
       </div>
 
       {/* Orphan disks */}
-      <div className="bg-surface-card border border-surface-border rounded-xl overflow-hidden">
+      <div className="bg-surface-card border border-surface-border rounded-xl overflow-visible">
         <h3 className="text-sm font-semibold text-white p-4 border-b border-surface-border flex items-center gap-2">
           <Trash2 className="w-4 h-4 text-red-400" /> Orphan persistent disks
         </h3>
         {orphans.length === 0 ? (
           <p className="text-sm text-gray-500 p-6 text-center">No orphan disks detected.</p>
         ) : (
-          <div className="overflow-x-auto">
+          <div className="overflow-x-auto overflow-y-visible">
             <table className="w-full text-sm">
               <thead className="bg-surface-hover text-xs text-gray-500 uppercase">
                 <tr>
@@ -161,6 +204,7 @@ export default function StorageManagement() {
                   <th className="px-4 py-2 text-left">Type</th>
                   <th className="px-4 py-2 text-right">Detached</th>
                   <th className="px-4 py-2 text-right">$/mo</th>
+                  <th className="px-4 py-2 text-left">Recommended Action</th>
                 </tr>
               </thead>
               <tbody>
@@ -172,6 +216,7 @@ export default function StorageManagement() {
                     <td className="px-4 py-2 text-gray-400">{o.diskType}</td>
                     <td className="px-4 py-2 text-right text-amber-400">{o.detachedDays}d</td>
                     <td className="px-4 py-2 text-right text-red-400 font-semibold">{fmt(o.monthlyCost)}</td>
+                    <td className="px-4 py-2"><ActionCell row={o} /></td>
                   </tr>
                 ))}
               </tbody>
@@ -181,11 +226,11 @@ export default function StorageManagement() {
       </div>
 
       {/* Snapshot policies */}
-      <div className="bg-surface-card border border-surface-border rounded-xl overflow-hidden">
+      <div className="bg-surface-card border border-surface-border rounded-xl overflow-visible">
         <h3 className="text-sm font-semibold text-white p-4 border-b border-surface-border flex items-center gap-2">
           <Snowflake className="w-4 h-4 text-blue-400" /> Snapshot policies
         </h3>
-        <div className="overflow-x-auto">
+        <div className="overflow-x-auto overflow-y-visible">
           <table className="w-full text-sm">
             <thead className="bg-surface-hover text-xs text-gray-500 uppercase">
               <tr>
@@ -194,6 +239,7 @@ export default function StorageManagement() {
                 <th className="px-4 py-2 text-right">Retention</th>
                 <th className="px-4 py-2 text-right">Snapshots</th>
                 <th className="px-4 py-2 text-right">$/mo</th>
+                <th className="px-4 py-2 text-left">Recommended Action</th>
               </tr>
             </thead>
             <tbody>
@@ -204,6 +250,7 @@ export default function StorageManagement() {
                   <td className="px-4 py-2 text-right text-gray-300">{p.retentionDays}d</td>
                   <td className="px-4 py-2 text-right text-gray-300">—</td>
                   <td className="px-4 py-2 text-right text-gray-300">{fmt(p.monthlyCost)}</td>
+                  <td className="px-4 py-2"><ActionCell row={p} /></td>
                 </tr>
               ))}
             </tbody>

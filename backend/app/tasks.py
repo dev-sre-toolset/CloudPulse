@@ -10,7 +10,8 @@ from flask import current_app
 
 from .extensions import db, celery
 from .models import (
-    Client, Resource, BillingData, SecurityCheck, IngestionLog
+    Client, Resource, BillingData, SecurityCheck, IngestionLog,
+    OptimizationEvent,
 )
 from .config import Config
 
@@ -94,6 +95,12 @@ def ingest_compute():
 # ─── Billing Ingestion ───────────────────────────────────────────────────────
 @celery.task(name="app.tasks.ingest_billing")
 def ingest_billing():
+    """Pull the last 30 days of billing — idempotent insert so we can rerun.
+
+    The historical (>35d old) backfill happens once via ingest_billing_full;
+    this task is just for the rolling window so the 'today' rows that the mock
+    appends each mutate cycle land in the DB.
+    """
     db.session.remove()
     log_id = _log_start(CLIENT_ID, "ingest_billing")
     try:
@@ -102,15 +109,27 @@ def ingest_billing():
                     params={"start": start_date.isoformat()})
         records = data.get("records", [])
 
-        BillingData.query.filter(
-            BillingData.client_id == CLIENT_ID,
-            BillingData.date_day >= start_date,   # date object, not string
-        ).delete()
+        # Build set of (date, cost_type, region, game) tuples we already have
+        # so we only insert the new rows the mock has appended this cycle.
+        existing = set(
+            db.session.query(
+                BillingData.date_day, BillingData.cost_type,
+                BillingData.region, BillingData.game_title,
+            ).filter(
+                BillingData.client_id == CLIENT_ID,
+                BillingData.date_day >= start_date,
+            ).all()
+        )
 
+        inserted = 0
         for rec in records:
+            d_day = date.fromisoformat(rec["date"]) if isinstance(rec["date"], str) else rec["date"]
+            key = (d_day, rec["cost_type"], rec.get("region"), rec.get("game_title"))
+            if key in existing:
+                continue
             bd = BillingData(
                 client_id=CLIENT_ID,
-                date_day=rec["date"],
+                date_day=d_day,
                 total_cost=rec["cost"],
                 cost_type=rec["cost_type"],
                 region=rec.get("region"),
@@ -118,10 +137,12 @@ def ingest_billing():
                 currency=rec.get("currency", "USD"),
             )
             db.session.add(bd)
+            inserted += 1
 
         db.session.commit()
-        _log_finish(log_id, len(records))
-        log.info("Ingested %d billing records", len(records))
+        _log_finish(log_id, inserted)
+        log.info("Ingested %d new billing records (skipped %d existing)",
+                 inserted, len(records) - inserted)
     except Exception as e:
         db.session.rollback()
         _log_finish(log_id, error=e)
@@ -392,11 +413,111 @@ def ingest_storage_ext():
         log.error("ingest_storage_ext failed: %s", e)
 
 
+# ─── Optimization Event Sync ─────────────────────────────────────────────────
+# Mock-gcp's /admin/mutate produces a mutation log of every cloud-state
+# change (instance provisioned, GKE pool scaled down, redis tier downgraded,
+# orphan disk deleted, etc.). This task mirrors those into the
+# `optimization_events` table so the Executive / Engineering Lead MoM panels
+# can plot "savings realised vs new infra cost added" each month.
+
+# Map mock-gcp mutation kind → semantic bucket.
+_OPT_KINDS_NEW_INFRA = {
+    "instance_provisioned",
+}
+_OPT_KINDS_RESTART = {
+    # State flips that don't add new infra cost — recorded for completeness
+    # but excluded from monthly cost roll-ups.
+    "instance_started", "instance_stopped",
+}
+_OPT_KINDS_SAVING = {
+    "instance_decommissioned", "redis_downgraded",
+    "gke_pool_scaled_down", "orphan_disk_deleted",
+}
+
+
+@celery.task(name="app.tasks.sync_optimization_events")
+def sync_optimization_events():
+    db.session.remove()
+    log_id = _log_start(CLIENT_ID, "sync_optimization_events")
+    try:
+        # Pull only events newer than the last one we've recorded.
+        latest = (
+            db.session.query(OptimizationEvent.occurred_at)
+            .filter_by(client_id=CLIENT_ID)
+            .order_by(OptimizationEvent.occurred_at.desc())
+            .first()
+        )
+        params = {}
+        if latest and latest[0]:
+            params["since"] = latest[0].isoformat()
+        data = _gcp("/admin/mutations", params=params)
+        events = data.get("events", [])
+
+        # Pre-load existing dedupe keys so we never trip the unique constraint.
+        existing_keys = set(
+            (occ, kind, name)
+            for occ, kind, name in db.session.query(
+                OptimizationEvent.occurred_at,
+                OptimizationEvent.kind,
+                OptimizationEvent.resource_name,
+            ).filter(OptimizationEvent.client_id == CLIENT_ID).all()
+        )
+
+        added = 0
+        for ev in events:
+            kind = ev.get("kind")
+            if kind not in (_OPT_KINDS_NEW_INFRA | _OPT_KINDS_SAVING | _OPT_KINDS_RESTART):
+                continue
+            try:
+                occurred = datetime.fromisoformat(ev.get("at", "").rstrip("Z"))
+            except ValueError:
+                continue
+            key = (occurred, kind, ev.get("name"))
+            if key in existing_keys:
+                continue
+            row = OptimizationEvent(
+                client_id=CLIENT_ID,
+                occurred_at=occurred,
+                kind=kind,
+                category=ev.get("category"),
+                resource_name=ev.get("name"),
+                region=ev.get("region"),
+                monthly_cost=float(ev.get("monthly_cost") or 0)
+                              if kind in _OPT_KINDS_NEW_INFRA else 0,
+                monthly_saving=float(ev.get("monthly_saving") or 0)
+                                if kind in _OPT_KINDS_SAVING else 0,
+                payload_json=ev,
+            )
+            db.session.add(row)
+            existing_keys.add(key)
+            added += 1
+        db.session.commit()
+        _log_finish(log_id, added)
+        log.info("Synced %d optimisation events", added)
+    except Exception as e:
+        db.session.rollback()
+        _log_finish(log_id, error=e)
+        log.error("sync_optimization_events failed: %s", e)
+
+
 # ─── Master Ingestion Task ───────────────────────────────────────────────────
 @celery.task(name="app.tasks.ingest_all")
 def ingest_all():
-    """Orchestrate all ingestion tasks."""
+    """Orchestrate all ingestion tasks.
+
+    Step 1: ask the mock-gcp to mutate its persisted state (so each cycle
+    looks like a fresh snapshot from a live cloud — VMs scaling, idle going
+    away, new infra showing up). Step 2: pull the new snapshot.
+    """
     log.info("Starting full GCP ingestion cycle...")
+    try:
+        resp = requests.post(f"{GCP_BASE}/admin/mutate", timeout=15)
+        if resp.ok:
+            log.info("Mock-GCP mutate ok: %s", resp.json().get("mutations"))
+        else:
+            log.warning("Mock-GCP mutate returned %s: %s", resp.status_code, resp.text[:200])
+    except Exception as e:
+        log.warning("Mock-GCP mutate call failed (continuing): %s", e)
     ingest_billing_full.delay()
     ingest_compute.delay()
     ingest_databases.delay()
@@ -406,6 +527,7 @@ def ingest_all():
     ingest_storage_ext.delay()
     ingest_billing.delay()
     ingest_security.delay()
+    sync_optimization_events.delay()
     run_ccoa.delay()
     run_sca.delay()
 

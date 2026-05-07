@@ -349,6 +349,58 @@ def _tags(r):
     return (_meta(r).get("tags") or {})
 
 
+# ── Real per-resource cost math ──────────────────────────────────────────────
+# Reliability cost-deltas previously used hand-picked multipliers (monthly *
+# 0.70 for HA, $73 * 12 for a regional control plane, etc.). Those numbers
+# ignored the customer's negotiated pricing. Each mock resource now ships a
+# `discountFactor` (1.0 = list price, 0.85 = 15% off via CUDs/EDP), so the
+# effective monthly cost is `monthly_list * discountFactor`. The "extra cost"
+# of an HA upgrade is computed as `effective_monthly * tier_uplift_pct`.
+
+# Tier uplift percentages — sourced from current GCP list-price ratios between
+# the cheaper / less-redundant SKU and its HA / regional counterpart. Edit if
+# a customer's contract bakes in different ratios.
+_TIER_UPLIFT_PCT = {
+    "sql_zonal_to_regional":     0.70,   # HA Cloud SQL ≈ 1.7× zonal
+    "sql_pitr_storage":          0.15,   # PITR adds ~15 % to storage line
+    "sql_extended_backups":      0.05,   # +1 wk retention beyond default
+    "redis_basic_to_standard_ha":0.90,   # STANDARD_HA ≈ 1.9× BASIC
+    "gke_zonal_to_regional_cp":  None,   # absolute uplift (see below)
+    "storage_versioning":        0.20,   # versioning + retention adds ~20 %
+}
+
+# Regional control-plane is billed at a flat $0.10/hr regardless of cluster
+# size, so it's an absolute uplift, not a percentage of the cluster cost.
+_REGIONAL_CP_LIST_MONTHLY = 73.0
+
+
+def _effective_monthly(meta: dict, key: str = "monthlyCost") -> float:
+    """Itemised monthly cost for the resource after the customer's discount.
+
+    Falls back to hourlyCost × 730 if monthlyCost isn't on the metadata.
+    """
+    monthly = meta.get(key)
+    if monthly is None:
+        hourly = meta.get("hourlyCost")
+        monthly = float(hourly or 0) * 730
+    discount = float(meta.get("discountFactor", 1.0) or 1.0)
+    return float(monthly or 0) * discount
+
+
+def _cost_delta_pct(meta: dict, uplift_key: str, base_key: str = "monthlyCost") -> float:
+    """Annualised $ uplift for moving the resource to the higher tier."""
+    pct = _TIER_UPLIFT_PCT.get(uplift_key)
+    if pct is None:
+        return 0.0
+    return round(_effective_monthly(meta, base_key) * pct * 12, 2)
+
+
+def _cost_delta_regional_cp(meta: dict) -> float:
+    """Regional control plane uplift — absolute, not percentage."""
+    discount = float(meta.get("discountFactor", 1.0) or 1.0)
+    return round(_REGIONAL_CP_LIST_MONTHLY * discount * 12, 2)
+
+
 def _env(r):
     return _tags(r).get("env", "prod")
 
@@ -372,10 +424,10 @@ def techlead_reliability():
         if _env(r) != "prod":
             continue
         avail = meta.get("availabilityType", "ZONAL")
-        monthly = float(meta.get("monthlyCost", 0) or 0)
         if avail != "REGIONAL":
-            # HA adds ~70% to Cloud SQL cost (duplicate instance + sync replication)
-            cost_delta = monthly * 0.70 * 12
+            # HA = duplicate primary + sync replica → 70 % uplift on the
+            # itemised line, applied AFTER the customer's negotiated discount.
+            cost_delta = _cost_delta_pct(meta, "sql_zonal_to_regional")
             findings.append({
                 "area": "database_ha",
                 "severity": "high",
@@ -402,15 +454,14 @@ def techlead_reliability():
             continue
         backup_days = int(meta.get("backupRetentionDays", 7) or 7)
         pitr = bool(meta.get("pointInTimeRecoveryEnabled"))
-        storage_cost = float(meta.get("storageMonthlyCost", 0) or 0)
         issues = []
         cost_delta = 0
         if not pitr:
             issues.append("no PITR")
-            cost_delta += storage_cost * 0.15 * 12  # PITR adds ~15%
+            cost_delta += _cost_delta_pct(meta, "sql_pitr_storage", base_key="storageMonthlyCost")
         if backup_days < 14:
             issues.append(f"backup retention only {backup_days}d")
-            cost_delta += storage_cost * 0.05 * 12
+            cost_delta += _cost_delta_pct(meta, "sql_extended_backups", base_key="storageMonthlyCost")
         if issues:
             findings.append({
                 "area": "database_backup",
@@ -436,7 +487,7 @@ def techlead_reliability():
         if _env(r) != "prod":
             continue
         if meta.get("locationType") == "ZONAL":
-            cost_delta = 73 * 12  # regional CP adds ~$73/mo
+            cost_delta = _cost_delta_regional_cp(meta)
             findings.append({
                 "area": "gke_ha",
                 "severity": "high",
@@ -464,11 +515,12 @@ def techlead_reliability():
         if meta.get("autoscalingEnabled"):
             continue
         nodes = int(meta.get("currentNodeCount", 0) or 0)
-        monthly = float(meta.get("monthlyCost", 0) or 0)
         if nodes < 3:
             continue
-        # Autoscaling adds capacity headroom for peak events — modelled as +15% burst reserve
-        cost_delta = monthly * 0.15 * 12
+        # Burst headroom = 15 % more capacity allocated; itemised on the pool's
+        # actual monthly cost so a cheap pool's uplift is small and a big
+        # pool's uplift scales accordingly.
+        cost_delta = round(_effective_monthly(meta) * 0.15 * 12, 2)
         findings.append({
             "area": "gke_capacity",
             "severity": "medium",
@@ -495,9 +547,8 @@ def techlead_reliability():
             continue
         tier = meta.get("tier", "BASIC")
         role = _tags(r).get("role", "")
-        monthly = float(meta.get("monthlyCost", 0) or 0)
         if tier == "BASIC" and role in ("session", "auth", "leaderboard"):
-            cost_delta = monthly * 0.9 * 12  # STANDARD_HA ~ 1.8× of BASIC
+            cost_delta = _cost_delta_pct(meta, "redis_basic_to_standard_ha")
             findings.append({
                 "area": "cache_ha",
                 "severity": "high",
@@ -551,8 +602,7 @@ def techlead_reliability():
             continue
         if meta.get("versioningEnabled"):
             continue
-        monthly = float(meta.get("monthlyCost", 0) or 0)
-        cost_delta = monthly * 0.20 * 12  # versioning typically +15-25%
+        cost_delta = _cost_delta_pct(meta, "storage_versioning")
         findings.append({
             "area": "storage_versioning",
             "severity": "medium",

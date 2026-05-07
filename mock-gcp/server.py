@@ -1,10 +1,12 @@
 """
 Mock GCP API Server
 ====================
-Simulates GCP Cloud APIs with realistic gaming-company data for NexGen Studios.
+Simulates GCP Cloud APIs with realistic gaming-company data for ScaleTech.
 Provides: Compute Engine, Cloud Monitoring, Cloud Billing, Security/Asset APIs.
 
-All data is deterministically seeded so responses are stable across restarts.
+State is persisted to /data/mock_gcp_state.json (Docker volume) so that
+mutations applied by Celery via /admin/mutate survive container restarts and
+build-up over time. See state_store.py for the storage / mutation primitives.
 """
 
 import os
@@ -15,6 +17,7 @@ from dotenv import load_dotenv
 from flask import Flask, jsonify, request
 import numpy as np
 
+import state_store
 from services import BLUEPRINTS as EXT_BLUEPRINTS
 from services import cloudsql as _cloudsql_mod
 from services import memorystore as _redis_mod
@@ -33,12 +36,19 @@ app = Flask(__name__)
 for _bp in EXT_BLUEPRINTS:
     app.register_blueprint(_bp)
 
-# ─── Deterministic seed for stable data ──────────────────────────────────────
+# ─── Deterministic seed for stable INITIAL data (mutations drift it from there) ─
 random.seed(42)
 np.random.seed(42)
 
 PROJECT_ID = "scaletech-prod"
 BILLING_ACCOUNT = "01A2B3-SCALETECH"
+
+# Customers usually negotiate ~15 % off list price (CUDs / EDP / committed use).
+# Per-resource override sits on the resource itself as `discountFactor`.
+DEFAULT_DISCOUNT_FACTOR = float(os.environ.get("CUSTOMER_DISCOUNT_FACTOR", "0.85"))
+
+# Anchor for the historical billing back-fill (1 March 2025 by default).
+BILLING_HISTORY_START = os.environ.get("BILLING_HISTORY_START_DATE", "2025-03-01")
 
 # ─── Game titles and regions ──────────────────────────────────────────────────
 GAME_TITLES = ["Galaxy Siege", "RaceX Online", "Battle Royale Z", "Dungeon Crawlers", "Neon Drift"]
@@ -108,6 +118,9 @@ def build_compute_instances():
                     "currentCpuUtilization": round(cpu_util, 2),
                     "currentMemoryUtilization": round(mem_util, 2),
                     "hourlyCost": round(spec["base_cost"] * rng.uniform(0.9, 1.1), 4),
+                    # Customer-negotiated discount on this resource — fed into
+                    # itemised cost math (techlead reliability, optimisation deltas).
+                    "discountFactor": round(DEFAULT_DISCOUNT_FACTOR + rng.uniform(-0.05, 0.05), 3),
                     "tags": {"game": game, "env": "production", "role": "game-server"},
                     "labels": {"game-title": game.lower().replace(" ", "-"), "environment": "production"},
                     "creationTimestamp": (datetime.now(timezone.utc).replace(tzinfo=None) - timedelta(days=rng.randint(30, 730))).isoformat() + "Z",
@@ -144,6 +157,7 @@ def build_compute_instances():
                     "gpuType": spec.get("gpu", "NVIDIA A100"),
                     "gpuCount": spec.get("gpu_count", 1),
                     "hourlyCost": round(spec["base_cost"] * rng.uniform(0.95, 1.05), 4),
+                    "discountFactor": round(DEFAULT_DISCOUNT_FACTOR + rng.uniform(-0.05, 0.05), 3),
                     "tags": {"game": game, "env": "production", "role": "gpu-render"},
                     "labels": {"game-title": game.lower().replace(" ", "-"), "environment": "production", "workload": "gpu"},
                     "creationTimestamp": (datetime.now(timezone.utc).replace(tzinfo=None) - timedelta(days=rng.randint(10, 180))).isoformat() + "Z",
@@ -175,6 +189,7 @@ def build_compute_instances():
                 "currentCpuUtilization": round(rng.uniform(10, 55), 2),
                 "currentMemoryUtilization": round(rng.uniform(40, 75), 2),
                 "hourlyCost": round(MACHINE_TYPES["n1-highmem-8"]["base_cost"] * 1.1, 4),
+                "discountFactor": round(DEFAULT_DISCOUNT_FACTOR + rng.uniform(-0.05, 0.05), 3),
                 "tags": {"game": game, "env": env, "role": "database"},
                 "labels": {"game-title": game_slug, "environment": env, "workload": "database"},
                 "creationTimestamp": (datetime.now(timezone.utc).replace(tzinfo=None) - timedelta(days=rng.randint(100, 900))).isoformat() + "Z",
@@ -188,12 +203,18 @@ def build_compute_instances():
     return instances
 
 
-# Pre-build instances once at startup
-_INSTANCES = build_compute_instances()
+# Persisted on first build — subsequent restarts replay the same list with
+# whatever mutations Celery has applied.
+_INSTANCES = state_store.load_or_build("instances", build_compute_instances)
 
 
-def build_billing_history(months=14):
-    """Generate realistic billing data with gaming seasonality (weekends, events)."""
+def build_billing_history(months: int = 14, start_date: str | None = None):
+    """Generate realistic billing data with gaming seasonality (weekends, events).
+
+    If ``start_date`` is supplied (ISO YYYY-MM-DD) we walk forward from that
+    date to today — used for the historical back-fill from 2025-03-01.
+    Otherwise we walk backwards ``months`` months from today.
+    """
     rng = random.Random(99)
     records = []
     today = date.today()
@@ -208,15 +229,27 @@ def build_billing_history(months=14):
         "other":    3500,
     }
 
-    # Growth trend: ~3% month-over-month
-    for m in range(months, -1, -1):
-        if m == 0:
-            month_start = today.replace(day=1)
-        else:
-            month_start = today.replace(day=1) - timedelta(days=m * 30)
+    if start_date:
+        # Forward walk from anchor → today, full months only
+        anchor = date.fromisoformat(start_date)
+        first = anchor.replace(day=1)
+        month_iter = []
+        cursor = first
+        while cursor <= today:
+            month_iter.append(cursor)
+            year, mo = (cursor.year + 1, 1) if cursor.month == 12 else (cursor.year, cursor.month + 1)
+            cursor = date(year, mo, 1)
+    else:
+        month_iter = []
+        for m in range(months, -1, -1):
+            month_iter.append(today.replace(day=1) - timedelta(days=m * 30) if m else today.replace(day=1))
+
+    months_total = len(month_iter)
+    for ix, month_start in enumerate(month_iter):
         days_in_month = 30
-        growth_factor = 1 + (months - m) * 0.03
-        # Seasonal multipliers (summer + winter holidays spike)
+        # Gentle ~2.5 %/mo growth so MoM panel shows trend (with optimisations
+        # bringing it back down where they happen).
+        growth_factor = 1 + ix * 0.025
         month_num = ((month_start.month - 1) % 12) + 1
         seasonal = 1.0
         if month_num in [7, 8]:   seasonal = 1.20  # Summer
@@ -252,7 +285,10 @@ def build_billing_history(months=14):
     return records
 
 
-_BILLING = build_billing_history()
+# Historical backfill from BILLING_HISTORY_START → today; persisted afterwards.
+_BILLING = state_store.load_or_build(
+    "billing", lambda: build_billing_history(start_date=BILLING_HISTORY_START)
+)
 
 
 def build_security_findings():
@@ -313,7 +349,47 @@ def build_security_findings():
     return findings
 
 
-_SECURITY = build_security_findings()
+_SECURITY = state_store.load_or_build("security_findings", build_security_findings)
+
+
+# ── Mirror extended-service collections into the state store ─────────────────
+# The extended modules build their own datasets at import time. We register
+# them with state_store so that:
+#   1. Mutations to instances/sql/redis/etc. all persist to the same JSON.
+#   2. /admin/mutate has a single authoritative store to nudge.
+# Reads still go through the originating module's `_X` constant — we just
+# point that constant at the persisted list so it survives restarts.
+state_store.set_value("sql_instances",      _cloudsql_mod._SQL)        if not state_store.get("sql_instances")      else None
+state_store.set_value("redis_instances",    _redis_mod._REDIS)         if not state_store.get("redis_instances")    else None
+state_store.set_value("memcached_instances",_redis_mod._MEMCACHED)     if not state_store.get("memcached_instances")else None
+state_store.set_value("bq_datasets",        _bq_mod._DATASETS)         if not state_store.get("bq_datasets")        else None
+state_store.set_value("gke_clusters",       _gke_mod._CLUSTERS)        if not state_store.get("gke_clusters")       else None
+state_store.set_value("loadbalancers",      _lb_mod._LBS)              if not state_store.get("loadbalancers")      else None
+state_store.set_value("static_ips",         _net_mod._IPS)             if not state_store.get("static_ips")         else None
+state_store.set_value("nats",               _net_mod._NATS)            if not state_store.get("nats")               else None
+state_store.set_value("cdn",                _net_mod._CDN)             if not state_store.get("cdn")                else None
+state_store.set_value("vpns",               _net_mod._VPNS)            if not state_store.get("vpns")               else None
+state_store.set_value("egress",             _net_mod._EGRESS)          if not state_store.get("egress")             else None
+state_store.set_value("buckets",            _storage_mod._BUCKETS)     if not state_store.get("buckets")            else None
+state_store.set_value("orphan_disks",       _storage_mod._DISKS)       if not state_store.get("orphan_disks")       else None
+state_store.set_value("snapshots",          _storage_mod._SNAPS)       if not state_store.get("snapshots")          else None
+
+# Now point every module's local list back at the persisted version so the
+# mutation in state_store is observed by the read endpoints.
+_cloudsql_mod._SQL        = state_store.get("sql_instances")
+_redis_mod._REDIS         = state_store.get("redis_instances")
+_redis_mod._MEMCACHED     = state_store.get("memcached_instances")
+_bq_mod._DATASETS         = state_store.get("bq_datasets")
+_gke_mod._CLUSTERS        = state_store.get("gke_clusters")
+_lb_mod._LBS              = state_store.get("loadbalancers")
+_net_mod._IPS             = state_store.get("static_ips")
+_net_mod._NATS            = state_store.get("nats")
+_net_mod._CDN             = state_store.get("cdn")
+_net_mod._VPNS            = state_store.get("vpns")
+_net_mod._EGRESS          = state_store.get("egress")
+_storage_mod._BUCKETS     = state_store.get("buckets")
+_storage_mod._DISKS       = state_store.get("orphan_disks")
+_storage_mod._SNAPS       = state_store.get("snapshots")
 
 
 def get_metric_timeseries(resource_name, metric_type, hours=24):
@@ -636,6 +712,61 @@ def spot_savings(project):
                 "spotRatio": round(spot_hours / total_hours * 100, 1),
             })
     return jsonify({"spotSavings": records})
+
+
+# ── Admin endpoints (state mutation + introspection) ─────────────────────────
+# Celery hits /admin/mutate at the start of every ingest cycle. The mutation
+# is small and bounded — see state_store.mutate_*.
+
+@app.post("/admin/mutate")
+def admin_mutate():
+    """Apply a small bounded mutation to the persisted state.
+
+    Idempotent in the sense that calling it twice in a row is fine — the
+    mutation magnitude is small. Returns a per-collection diff summary so the
+    caller can log what changed.
+    """
+    rng = random.Random()  # non-deterministic — drift should differ each call
+    summary = {
+        "compute":   state_store.mutate_compute(rng),
+        "managed":   state_store.mutate_managed(rng),
+        "storage":   state_store.mutate_storage(rng),
+        "billing":   state_store.mutate_billing(rng),
+        "at":        datetime.utcnow().isoformat() + "Z",
+    }
+    state_store.persist()
+    return jsonify({"status": "ok", "mutations": summary})
+
+
+@app.get("/admin/mutations")
+def admin_mutations():
+    """Return the mutation log (filtered by since=ISO and kinds=csv)."""
+    since = request.args.get("since")
+    kinds = request.args.get("kinds")
+    kinds_t = tuple(kinds.split(",")) if kinds else None
+    return jsonify({"events": state_store.get_mutation_log(since=since, kinds=kinds_t)})
+
+
+@app.get("/admin/state-info")
+def admin_state_info():
+    """Quick sanity endpoint — sizes of each collection."""
+    pool_count = sum(len(c.get("nodePools") or []) for c in _gke_mod._CLUSTERS)
+    return jsonify({
+        "instances":           len(_INSTANCES),
+        "billing":             len(_BILLING),
+        "security":            len(_SECURITY),
+        "sql_instances":       len(_cloudsql_mod._SQL),
+        "redis_instances":     len(_redis_mod._REDIS),
+        "memcached_instances": len(_redis_mod._MEMCACHED),
+        "bq_datasets":         len(_bq_mod._DATASETS),
+        "gke_clusters":        len(_gke_mod._CLUSTERS),
+        "gke_nodepools":       pool_count,
+        "loadbalancers":       len(_lb_mod._LBS),
+        "static_ips":          len(_net_mod._IPS),
+        "buckets":             len(_storage_mod._BUCKETS),
+        "orphan_disks":        len(_storage_mod._DISKS),
+        "mutation_log":        len(state_store.get_mutation_log()),
+    })
 
 
 if __name__ == "__main__":

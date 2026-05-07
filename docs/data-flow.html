@@ -1,0 +1,261 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>Data flow &amp; mutation — CloudPulse docs</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="assets/styles.css">
+  <script src="https://cdn.jsdelivr.net/npm/mermaid@10/dist/mermaid.min.js"></script>
+  <script defer src="assets/site.js"></script>
+</head>
+<body>
+  <div class="app">
+    <aside class="sidebar">
+      <div class="brand">
+        <div class="logo">CP</div>
+        <div><span class="title">CloudPulse</span><span class="subtitle">Documentation</span></div>
+      </div>
+      <div class="section">Overview</div>
+      <nav><a href="index.html">Home</a></nav>
+      <div class="section">Architecture</div>
+      <nav>
+        <a href="architecture.html">System architecture</a>
+        <a href="data-flow.html">Data flow &amp; mutation</a>
+        <a href="ai-pipeline.html">AI pipeline (IIAA)</a>
+      </nav>
+      <div class="section">Code reference</div>
+      <nav><a href="modules.html">Module walkthrough</a></nav>
+      <div class="section">Cloud integration</div>
+      <nav>
+        <a href="gcp-integration.html">GCP integration</a>
+        <a href="multi-cloud.html">AWS / Azure migration</a>
+      </nav>
+    </aside>
+
+    <main class="main wide">
+      <div class="topbar"><div class="breadcrumb">Architecture · Data flow</div></div>
+      <h1>Data flow &amp; mutation lifecycle</h1>
+      <p class="lead">
+        Every hour, three things happen in lock-step: the simulated cloud nudges its own
+        state, the backend pulls a fresh snapshot, and the audit log of changes feeds the
+        month-over-month panels. This page walks the cycle end-to-end.
+      </p>
+
+      <h2>The hourly cycle</h2>
+
+      <div class="diagram">
+        <pre class="mermaid">
+sequenceDiagram
+    autonumber
+    participant Beat as Celery Beat
+    participant Worker as Celery Worker
+    participant Mock as mock-gcp /admin
+    participant State as state.json
+    participant API as mock-gcp REST
+    participant PG as Postgres
+    participant CCOA as CCOA agent
+    participant SCA as SCA agent
+    participant IIAA as IIAA cache builder
+
+    Beat->>Worker: enqueue ingest_all (every 1h)
+    Worker->>Mock: POST /admin/mutate
+    Mock->>State: drift CPU/mem, scale pools,<br/>provision/decom VMs, append today's bill
+    Mock->>State: append mutation_log entries
+    Mock-->>Worker: per-collection summary
+    Worker->>API: GET /compute, /sql, /redis,<br/>/bq, /gke, /storage, /network
+    API->>State: read
+    API-->>Worker: resource lists
+    Worker->>PG: UPSERT resources, BillingData
+    Worker->>Mock: GET /admin/mutations?since=last
+    Mock-->>Worker: new events
+    Worker->>PG: INSERT optimization_events (deduped)
+    Worker->>CCOA: run() — score + recommendations
+    CCOA->>PG: REPLACE recommendations rows
+    Worker->>SCA: run() — IRS + security recs
+    SCA->>PG: INSERT security_checks
+    Beat->>Worker: enqueue refresh_context_cache
+    Worker->>IIAA: build_and_store_cache()
+    IIAA->>PG: read full state
+    IIAA->>Mock: read enriched state
+    IIAA->>IIAA: build per-slice snapshots
+        </pre>
+        <p class="caption">A complete ingest cycle. Roughly 30 seconds at this scale.</p>
+      </div>
+
+      <h2>State drift in detail</h2>
+
+      <p>
+        The mock no longer regenerates from a fixed seed each restart — it persists to a
+        Docker volume and only mutates within bounded ranges. The mutation primitives live
+        in <span class="path">mock-gcp/state_store.py</span>:
+      </p>
+
+      <h3>Compute drift (every cycle, every running instance)</h3>
+      <ul>
+        <li><strong>CPU utilisation</strong> drifts ±10 % of its current value, clamped to <code>[0, 100]</code>.</li>
+        <li><strong>Memory utilisation</strong> drifts ±8 %.</li>
+        <li><strong>GPU utilisation</strong> drifts ±12 % where present.</li>
+      </ul>
+
+      <h3>Discrete state changes (probabilistic per cycle)</h3>
+      <table>
+        <thead><tr><th>Event</th><th>Trigger</th><th>What happens</th><th>Logged?</th></tr></thead>
+        <tbody>
+          <tr><td><code>instance_stopped</code></td><td>1.5 % roll on RUNNING VM</td><td>Status flips to TERMINATED</td><td>Yes</td></tr>
+          <tr><td><code>instance_started</code></td><td>1.5 % roll on TERMINATED VM</td><td>Status flips back to RUNNING</td><td>Yes</td></tr>
+          <tr><td><code>instance_provisioned</code></td><td>30 % roll per cycle</td><td>New VM appears with discounted cost</td><td>Yes (with monthly_cost)</td></tr>
+          <tr><td><code>instance_decommissioned</code></td><td>20 % roll if a TERMINATED VM exists</td><td>VM removed entirely</td><td>Yes</td></tr>
+          <tr><td><code>redis_downgraded</code></td><td>5 % roll if any STANDARD_HA Redis exists</td><td>Tier flips to BASIC, monthly cost × 0.40</td><td>Yes (with monthly_saving)</td></tr>
+          <tr><td><code>gke_pool_scaled_down</code></td><td>10 % roll if a pool with ≥4 nodes exists</td><td>Node count − 1, cost prorated</td><td>Yes (with monthly_saving)</td></tr>
+          <tr><td><code>orphan_disk_deleted</code></td><td>10 % roll if orphan disks exist</td><td>Disk removed, full monthly cost saved</td><td>Yes (with monthly_saving)</td></tr>
+        </tbody>
+      </table>
+
+      <div class="callout good">
+        <strong>Bounded</strong>. The mutation magnitudes are deliberately small so trends
+        accumulate visibly across days while the analytical signal — what's wasteful, what
+        needs attention — stays stable. Optimisation recommendations don't flicker between
+        ingest cycles.
+      </div>
+
+      <h2>Mutation log → optimization events</h2>
+
+      <p>
+        Every discrete state change above is appended to <code>state.json::mutation_log</code>
+        with the wall-clock UTC time. The Celery task <code>sync_optimization_events</code>
+        polls <code>GET /admin/mutations?since=...</code> with the timestamp of the most
+        recent local row, then writes new rows to the <code>optimization_events</code>
+        table:
+      </p>
+
+      <pre><code># backend/app/tasks.py — sync_optimization_events
+existing_keys = set(
+    (occurred_at, kind, resource_name)
+    for ... in db.session.query(OptimizationEvent...)
+)
+for ev in mock_events:
+    key = (occurred, ev["kind"], ev["name"])
+    if key in existing_keys:
+        continue            # dedup at the application layer
+    db.session.add(OptimizationEvent(
+        kind=ev["kind"],
+        category=ev.get("category"),
+        monthly_cost=ev.get("monthly_cost", 0)   if new-infra kind  else 0,
+        monthly_saving=ev.get("monthly_saving", 0) if savings kind  else 0,
+        ...
+    ))
+db.session.commit()
+</code></pre>
+
+      <p>The schema (defined in <span class="path">backend/app/models.py</span>):</p>
+
+      <pre><code>class OptimizationEvent(db.Model):
+    event_id        UUID PK
+    client_id       UUID FK → clients
+    occurred_at     TIMESTAMP                 # from mock mutation_log
+    kind            VARCHAR(50)               # e.g. instance_provisioned
+    category        VARCHAR(50)               # compute, cache, kubernetes, ...
+    resource_name   VARCHAR(255)
+    region          VARCHAR(100)
+    monthly_cost    NUMERIC(12,4)             # > 0 for new infra
+    monthly_saving  NUMERIC(12,4)             # > 0 for realised optimisation
+    payload_json    JSONB                     # full mutation event for audit
+    UNIQUE(client_id, occurred_at, kind, resource_name)
+</code></pre>
+
+      <h2>Billing pipeline</h2>
+
+      <p>
+        Two ingestion tasks split the work:
+      </p>
+
+      <h3><code>ingest_billing_full</code> — runs once</h3>
+      <p>
+        On first run only. Pulls the entire history from
+        <code>BILLING_HISTORY_START_DATE</code> (default <code>2025-03-01</code>) to today.
+        Subsequent calls short-circuit because <code>historical_count > 100</code>.
+      </p>
+
+      <h3><code>ingest_billing</code> — runs every cycle</h3>
+      <p>
+        Pulls the last 30 days from the mock and inserts only the rows we don't already
+        have. Idempotent — no delete-and-reinsert. The mock's <code>mutate_billing</code>
+        appends today's per-(category, game, region) cost row each cycle, and this task
+        just lifts those into Postgres.
+      </p>
+
+      <pre><code># pseudo
+existing = SET( (date_day, cost_type, region, game_title) )
+for rec in mock_billing:
+    if (rec.date, rec.cost_type, rec.region, rec.game) in existing: continue
+    INSERT BillingData(...)
+COMMIT</code></pre>
+
+      <h2>Cost-trend endpoint</h2>
+
+      <p>
+        <span class="path">backend/app/api/executive.py</span> exposes
+        <code>GET /v1/dashboard/executive/cost-trend?months=14</code>. It's the join of
+        billing and optimisation events:
+      </p>
+
+      <table>
+        <thead>
+          <tr><th>Column</th><th>Source</th><th>Meaning</th></tr>
+        </thead>
+        <tbody>
+          <tr><td><code>period</code></td><td>BillingData.date_day truncated to month</td><td>YYYY-MM</td></tr>
+          <tr><td><code>total_cost</code></td><td><code>SUM(BillingData.total_cost)</code></td><td>What the customer was billed</td></tr>
+          <tr><td><code>mom_delta_usd</code> / <code>mom_delta_pct</code></td><td>This month − previous month</td><td>Negative = cost dropped</td></tr>
+          <tr><td><code>new_infra_cost</code></td><td><code>SUM(OptimizationEvent.monthly_cost)</code> where kind=<code>instance_provisioned</code></td><td>Why cost might have risen</td></tr>
+          <tr><td><code>realised_savings</code></td><td><code>SUM(OptimizationEvent.monthly_saving)</code> where kind ∈ {downgrade, scale_down, decom, orphan_delete}</td><td>What optimisations actually paid back</td></tr>
+        </tbody>
+      </table>
+
+      <p>The frontend renders this in <span class="path">frontend/src/components/CostTrendPanel/index.jsx</span> as a stacked bar (savings green, new infra amber) under a line of total cost. Same component appears on the Executive and Engineering Lead dashboards.</p>
+
+      <h2>Inspecting the system live</h2>
+
+      <p>Useful commands when something looks off:</p>
+
+      <pre><code># What's in the persisted mock state?
+docker exec cco_mock_gcp curl -s http://localhost:8080/admin/state-info | jq
+
+# Show the last 10 mutations
+docker exec cco_mock_gcp curl -s http://localhost:8080/admin/mutations \
+  | jq '.events[-10:]'
+
+# Force a mutate cycle without waiting for celery
+docker exec cco_mock_gcp curl -s -XPOST http://localhost:8080/admin/mutate | jq
+
+# How many optimisation events made it into Postgres?
+docker exec cco_postgres psql -U cco -d cco_db -c \
+  "SELECT kind, COUNT(*), SUM(monthly_cost), SUM(monthly_saving)
+   FROM optimization_events GROUP BY kind ORDER BY 2 DESC;"
+
+# What does the cost-trend endpoint actually return?
+curl -s http://localhost:5000/v1/dashboard/executive/cost-trend | jq '.summary'
+</code></pre>
+
+      <h2>What does NOT change per cycle</h2>
+      <p>
+        Some collections are static-by-design — they describe seldom-changing topology
+        rather than runtime state:
+      </p>
+      <ul>
+        <li>Region list, game titles, machine type catalogue — domain constants.</li>
+        <li>Static IPs marked <code>RESERVED</code> — they're a known-waste pattern that should always be detectable.</li>
+        <li>Snapshot policy retention windows — operator-set, mutate path doesn't touch them.</li>
+        <li>Security findings — drift through <code>SCA.run()</code>, not through the mock mutation.</li>
+      </ul>
+
+      <p>
+        Continue to <a href="ai-pipeline.html">AI pipeline</a> for the IIAA Gemini flow,
+        or <a href="modules.html">Module walkthrough</a> for a file-by-file tour.
+      </p>
+    </main>
+  </div>
+</body>
+</html>

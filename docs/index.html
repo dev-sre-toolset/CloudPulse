@@ -1,0 +1,147 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>CloudPulse — Documentation</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="assets/styles.css">
+  <script src="https://cdn.jsdelivr.net/npm/mermaid@10/dist/mermaid.min.js"></script>
+  <script defer src="assets/site.js"></script>
+</head>
+<body>
+  <div class="app">
+    <aside class="sidebar">
+      <div class="brand">
+        <div class="logo">CP</div>
+        <div>
+          <span class="title">CloudPulse</span>
+          <span class="subtitle">Documentation</span>
+        </div>
+      </div>
+      <div class="section">Overview</div>
+      <nav>
+        <a href="index.html">Home</a>
+      </nav>
+      <div class="section">Architecture</div>
+      <nav>
+        <a href="architecture.html">System architecture</a>
+        <a href="data-flow.html">Data flow &amp; mutation</a>
+        <a href="ai-pipeline.html">AI pipeline (IIAA)</a>
+      </nav>
+      <div class="section">Code reference</div>
+      <nav>
+        <a href="modules.html">Module walkthrough</a>
+      </nav>
+      <div class="section">Cloud integration</div>
+      <nav>
+        <a href="gcp-integration.html">GCP integration</a>
+        <a href="multi-cloud.html">AWS / Azure migration</a>
+      </nav>
+    </aside>
+
+    <main class="main">
+      <section class="hero">
+        <div class="breadcrumb">Documentation · v1</div>
+        <h1>An AI-driven cloud cost &amp; reliability platform</h1>
+        <p class="lead">
+          CloudPulse ingests an organisation's cloud footprint, runs domain-specific agents over
+          it (cost, security, reliability), and surfaces role-tailored insights through a
+          three-stage Gemini pipeline. This site documents how the codebase is wired,
+          what each module does, and what changes are needed to point it at a real GCP
+          account or to extend it to AWS / Azure.
+        </p>
+        <div class="stack">
+          <span class="pill brand">Python · Flask 3</span>
+          <span class="pill brand">React 18 · Vite</span>
+          <span class="pill brand">Postgres 17</span>
+          <span class="pill brand">Redis 7</span>
+          <span class="pill brand">Celery</span>
+          <span class="pill brand">Gemini 2.5 Pro / Flash-Lite</span>
+          <span class="pill muted">Mock-GCP shim · GCP-shaped APIs</span>
+        </div>
+      </section>
+
+      <h2>What lives here</h2>
+      <div class="card-grid">
+        <div class="card">
+          <h3>System architecture</h3>
+          <p>Container topology, persistent stores, and how requests flow from React → Flask → Celery → mock-GCP and back.</p>
+          <a class="meta" href="architecture.html">See diagrams →</a>
+        </div>
+        <div class="card">
+          <h3>Data flow &amp; mutation</h3>
+          <p>How the mock cloud drifts state hourly, persists to a Docker volume, and feeds the optimisation-event audit trail powering the MoM panel.</p>
+          <a class="meta" href="data-flow.html">Walk through a cycle →</a>
+        </div>
+        <div class="card">
+          <h3>AI pipeline</h3>
+          <p>Three Gemini stages — flash-lite parses, pro analyses, flash-lite formats — with five sliced context caches and a comprehensive fallback.</p>
+          <a class="meta" href="ai-pipeline.html">Inside IIAA →</a>
+        </div>
+        <div class="card">
+          <h3>Module walkthrough</h3>
+          <p>File-by-file tour of the backend, frontend, and mock-GCP code with the responsibilities, key functions, and where to find them.</p>
+          <a class="meta" href="modules.html">Open the map →</a>
+        </div>
+        <div class="card">
+          <h3>GCP integration</h3>
+          <p>Replace the mock with real Google Cloud APIs: SDK choices, IAM roles, BigQuery billing-export, itemised pricing.</p>
+          <a class="meta" href="gcp-integration.html">Wire it up →</a>
+        </div>
+        <div class="card">
+          <h3>AWS / Azure migration</h3>
+          <p>Where to introduce a cloud-adapter abstraction, the per-service mapping table, and what stays untouched (frontend, prompts, schemas).</p>
+          <a class="meta" href="multi-cloud.html">Multi-cloud guide →</a>
+        </div>
+      </div>
+
+      <h2>What the platform does</h2>
+      <p>
+        CloudPulse carries three personas, each with a tailored dashboard wired to a different
+        slice of the same underlying data:
+      </p>
+      <table>
+        <thead>
+          <tr><th>Persona</th><th>Primary questions</th><th>Key surfaces</th></tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td><strong>Executive</strong> <span class="pill info">CFO / CTO</span></td>
+            <td>What is our spend trend? Where is the saving opportunity? What new infra is being provisioned?</td>
+            <td>MoM cost panel, savings forecast, regional efficiency, top opportunities.</td>
+          </tr>
+          <tr>
+            <td><strong>Engineering Lead</strong> <span class="pill warning">SRE / Architect</span></td>
+            <td>Where are reliability gaps? What architectural rearrangements unlock cost without losing redundancy?</td>
+            <td>Reliability improvements, optimisation themes, security backlog by sprint.</td>
+          </tr>
+          <tr>
+            <td><strong>DevOps Engineer</strong> <span class="pill success">Operator</span></td>
+            <td>Which exact resource is wasteful and what command fixes it?</td>
+            <td>Per-service tables (SQL / GKE / Redis / buckets / network), CLI-ready remediations.</td>
+          </tr>
+        </tbody>
+      </table>
+
+      <h2>Quick navigation</h2>
+      <p>
+        New to the codebase? Start at <a href="architecture.html">System architecture</a>
+        for the 30-second mental model, then read
+        <a href="data-flow.html">Data flow</a> for what happens every hour.
+      </p>
+      <p>
+        Wiring up a real GCP account? Skip to
+        <a href="gcp-integration.html">GCP integration</a>.
+      </p>
+      <p>
+        Planning a multi-cloud port? Read
+        <a href="multi-cloud.html">AWS / Azure migration</a> for the abstraction
+        boundary we already designed for.
+      </p>
+    </main>
+  </div>
+</body>
+</html>

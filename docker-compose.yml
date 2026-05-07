@@ -44,8 +44,13 @@ services:
     environment:
       FLASK_ENV: development
       PORT: 8080
+      MOCK_GCP_STATE_DIR: /data
+      BILLING_HISTORY_START_DATE: ${BILLING_HISTORY_START_DATE:-2025-03-01}
+      CUSTOMER_DISCOUNT_FACTOR: ${CUSTOMER_DISCOUNT_FACTOR:-0.85}
     ports:
       - "8080:8080"
+    volumes:
+      - mock_gcp_data:/data
     healthcheck:
       test: ["CMD", "curl", "-f", "http://localhost:8080/health"]
       interval: 15s
@@ -147,3 +152,4 @@ volumes:
   postgres_data:
   redis_data:
   celery_beat_data:
+  mock_gcp_data:

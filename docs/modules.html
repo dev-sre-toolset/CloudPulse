@@ -1,0 +1,335 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>Module walkthrough — CloudPulse docs</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="assets/styles.css">
+  <script src="https://cdn.jsdelivr.net/npm/mermaid@10/dist/mermaid.min.js"></script>
+  <script defer src="assets/site.js"></script>
+</head>
+<body>
+  <div class="app">
+    <aside class="sidebar">
+      <div class="brand">
+        <div class="logo">CP</div>
+        <div><span class="title">CloudPulse</span><span class="subtitle">Documentation</span></div>
+      </div>
+      <div class="section">Overview</div>
+      <nav><a href="index.html">Home</a></nav>
+      <div class="section">Architecture</div>
+      <nav>
+        <a href="architecture.html">System architecture</a>
+        <a href="data-flow.html">Data flow &amp; mutation</a>
+        <a href="ai-pipeline.html">AI pipeline (IIAA)</a>
+      </nav>
+      <div class="section">Code reference</div>
+      <nav><a href="modules.html">Module walkthrough</a></nav>
+      <div class="section">Cloud integration</div>
+      <nav>
+        <a href="gcp-integration.html">GCP integration</a>
+        <a href="multi-cloud.html">AWS / Azure migration</a>
+      </nav>
+    </aside>
+
+    <main class="main wide">
+      <div class="topbar"><div class="breadcrumb">Code reference</div></div>
+      <h1>Module walkthrough</h1>
+      <p class="lead">
+        File-by-file map of the codebase. Each section names the responsibility, the
+        key files, and the public surface area that other modules depend on.
+      </p>
+
+      <h2>Repository layout</h2>
+      <pre><code>cco/
+├── docker-compose.yml          # 6-service stack (postgres, redis, mock-gcp, backend, beat, worker, frontend)
+├── .env / .env.example         # Tenant-wide config (DB creds, Gemini keys, ingest interval, ...)
+├── db/init.sql                 # Postgres bootstrap — clients, resources, billing, ...
+│
+├── mock-gcp/                   # Simulated GCP — drop-in replacement for real APIs
+│   ├── server.py               # Top-level Flask app, compute/billing/security routes
+│   ├── state_store.py          # JSON persistence + mutation primitives
+│   └── services/               # Per-service blueprints
+│       ├── cloudsql.py         # /sql/v1/...
+│       ├── memorystore.py      # /redis/v1/...
+│       ├── bigquery.py         # /bigquery/v2/...
+│       ├── gke_pools.py        # /container/v2/...
+│       ├── loadbalancers.py    # /compute/v1/.../forwardingRules
+│       ├── network_ext.py      # /compute/v1/.../addresses, NAT, CDN, VPN, egress
+│       ├── storage_ext.py      # /storage/v2/b, orphan disks, snapshot policies
+│       └── billing_ext.py      # /billing/v2/... — widened cost categories
+│
+├── backend/
+│   ├── celery_worker.py        # Worker entry-point (Flask app context + db.engine.dispose-on-fork)
+│   ├── wsgi.py                 # Gunicorn entry-point
+│   └── app/
+│       ├── __init__.py         # create_app() — registers blueprints, configures Celery, runs db.create_all
+│       ├── config.py           # Env-driven config object
+│       ├── extensions.py       # SQLAlchemy, JWT, Celery, Redis singletons
+│       ├── models.py           # All ORM models (resources, billing, recs, opt-events, users, tasks)
+│       ├── seed.py             # Demo users + setup_complete flag
+│       ├── tasks.py            # Celery tasks: ingest_*, run_ccoa, run_sca, sync_optimization_events, refresh_context_cache
+│       ├── agents/
+│       │   ├── ccoa.py         # Cloud Cost Optimization Agent (forecast + recs)
+│       │   ├── sca.py          # Security &amp; Compliance Agent (IRS + recs)
+│       │   ├── iiaa.py         # 3-stage Gemini pipeline + multi-slice cache
+│       │   └── checks/         # Per-domain CCOA checks (compute, storage, database, ...)
+│       └── api/
+│           ├── auth.py         # /v1/auth — register, login, invite, demo-login
+│           ├── users.py        # /v1/users — admin CRUD + role management
+│           ├── tasks_api.py    # /v1/tasks — task board CRUD
+│           ├── executive.py    # /v1/dashboard/executive — exec dashboard, savings, security, cost-trend
+│           ├── techlead.py     # /v1/dashboard/techlead — eng-lead dashboard, savings, security, reliability, optimization
+│           ├── devops.py       # /v1/dashboard/devops — devops dashboard, services, security, optimise
+│           ├── recommendations.py  # /v1/recommendations — list / status update
+│           ├── resources_api.py    # /v1/resources/{id} — drilldown for ResourceDetailModal
+│           ├── query.py        # /v1/query/submit — chatbot entry-point
+│           └── onboarding.py   # /v1/onboarding — first-run wizard
+│
+├── frontend/
+│   ├── vite.config.js
+│   ├── index.html
+│   └── src/
+│       ├── main.jsx, App.jsx       # Entry + router
+│       ├── store/index.js          # Zustand auth + active role store
+│       ├── services/api.js         # Axios client with all backend endpoints
+│       ├── components/
+│       │   ├── Layout/             # Sidebar, TopBar
+│       │   ├── ChatAssistant/      # Floating Gemini chat
+│       │   ├── ResourceDetailModal/ # Per-resource drilldown
+│       │   ├── TaskCreationModal/, TaskPanel/
+│       │   ├── CostTrendPanel/     # MoM cost + new-infra widget (shared)
+│       │   └── common/             # MetricCard, LoadingSpinner, SeverityBadge
+│       └── pages/
+│           ├── Login, Register, Setup, AcceptInvite, AIAssist
+│           ├── Admin/              # User &amp; role management
+│           ├── Executive/          # Dashboard, Savings, Security, SavingsByCategory
+│           ├── TechLead/           # Dashboard, Reliability, Optimization, Savings, Security
+│           └── DevOps/             # Dashboard, Optimise, ManagedServices, StorageManagement, NetworkOptimisations, Security
+│
+└── docs/                       # This documentation site
+</code></pre>
+
+      <h2>Mock-GCP modules</h2>
+      <p>
+        The mock is a stand-alone Flask process that exposes GCP-shaped REST endpoints.
+        It owns its own state on disk; the backend treats it as a remote API.
+      </p>
+
+      <table>
+        <thead><tr><th>File</th><th>Responsibility</th><th>Public surface</th></tr></thead>
+        <tbody>
+          <tr>
+            <td><span class="path">mock-gcp/server.py</span></td>
+            <td>App factory; compute/billing/security routes; admin endpoints; on import, registers state-store mirrors for every services-* dataset.</td>
+            <td><code>/compute/v1/...</code>, <code>/billing/v1/...</code>, <code>/security/v1/...</code>, <code>/admin/mutate</code>, <code>/admin/mutations</code>, <code>/admin/state-info</code></td>
+          </tr>
+          <tr>
+            <td><span class="path">mock-gcp/state_store.py</span></td>
+            <td>Single-writer JSON persistence at <code>/data/mock_gcp_state.json</code>; <code>load_or_build(name, factory)</code>; mutation primitives (drift, occasional state flip, append billing).</td>
+            <td><code>load_or_build</code>, <code>get</code>, <code>set_value</code>, <code>persist</code>, <code>mutate_compute</code>, <code>mutate_managed</code>, <code>mutate_storage</code>, <code>mutate_billing</code>, <code>get_mutation_log</code></td>
+          </tr>
+          <tr>
+            <td><span class="path">mock-gcp/services/cloudsql.py</span></td>
+            <td>~25 Cloud SQL instances across games + envs; PITR / HA / discount fields.</td>
+            <td><code>/sql/v1/projects/{p}/instances</code></td>
+          </tr>
+          <tr>
+            <td><span class="path">mock-gcp/services/memorystore.py</span></td>
+            <td>Redis (BASIC + STANDARD_HA) and Memcached instances.</td>
+            <td><code>/redis/v1/...</code>, <code>/memcache/v1/...</code></td>
+          </tr>
+          <tr>
+            <td><span class="path">mock-gcp/services/bigquery.py</span></td>
+            <td>~20 datasets, on-demand vs flat-rate, 30-day scan volume (capped at 12 TB after the unit-bug fix).</td>
+            <td><code>/bigquery/v2/...</code></td>
+          </tr>
+          <tr>
+            <td><span class="path">mock-gcp/services/gke_pools.py</span></td>
+            <td>~8 GKE clusters with nested node pools, Autopilot flag, EOL date.</td>
+            <td><code>/container/v2/...</code></td>
+          </tr>
+          <tr>
+            <td><span class="path">mock-gcp/services/network_ext.py</span></td>
+            <td>Static IPs (incl. unused), NAT gateways, Cloud CDN backends, VPN tunnels, detailed per-(src,dest) egress.</td>
+            <td><code>/compute/v1/.../addresses</code>, <code>/.../routers/nats</code>, <code>/cdn/v1/...</code>, <code>/.../vpnTunnels</code>, <code>/.../detailedEgress</code></td>
+          </tr>
+          <tr>
+            <td><span class="path">mock-gcp/services/storage_ext.py</span></td>
+            <td>Buckets with lifecycle/access flags, orphan persistent disks, snapshot policies.</td>
+            <td><code>/storage/v2/b</code>, <code>/.../orphanDisks</code>, <code>/.../snapshotPolicies</code></td>
+          </tr>
+          <tr>
+            <td><span class="path">mock-gcp/services/billing_ext.py</span></td>
+            <td>Widened billing categories: kubernetes, cache, loadbalancer, bigquery, cdn, logging.</td>
+            <td><code>/billing/v2/...</code></td>
+          </tr>
+        </tbody>
+      </table>
+
+      <h2>Backend modules</h2>
+
+      <h3>Plumbing</h3>
+      <table>
+        <thead><tr><th>File</th><th>Purpose</th></tr></thead>
+        <tbody>
+          <tr><td><span class="path">backend/celery_worker.py</span></td>
+              <td>Worker entry-point. Pushes a Flask app context AND registers <code>worker_process_init → db.engine.dispose()</code> so each forked Celery child gets its own connection pool (fixes <code>PGRES_TUPLES_OK</code> errors caused by inherited sockets).</td></tr>
+          <tr><td><span class="path">backend/app/__init__.py</span></td>
+              <td><code>create_app()</code> wires Flask, SQLAlchemy, JWT, Celery beat schedule, blueprints. Runs <code>db.create_all()</code> + <code>seed_demo_users()</code> on first boot.</td></tr>
+          <tr><td><span class="path">backend/app/extensions.py</span></td>
+              <td>Singleton SQLAlchemy / JWT / Celery / redis clients. <code>get_redis()</code> is what every IIAA path uses.</td></tr>
+          <tr><td><span class="path">backend/app/config.py</span></td>
+              <td>Env-driven config: DATABASE_URL, REDIS_URL, GEMINI_API_KEY, GEMINI_MODEL_PRO/LITE, INGESTION_INTERVAL_SECONDS (default 3600), CUSTOMER_DISCOUNT_FACTOR.</td></tr>
+          <tr><td><span class="path">backend/app/models.py</span></td>
+              <td>Every ORM model. Notable: <code>OptimizationEvent</code> has a unique key on <code>(client_id, occurred_at, kind, resource_name)</code> so re-running the sync task is idempotent.</td></tr>
+          <tr><td><span class="path">backend/app/seed.py</span></td>
+              <td>Demo users (lowercase emails — login normalises) and the <code>onboard_status='setup_complete'</code> flip that prevents fresh registrations from silently becoming admin.</td></tr>
+        </tbody>
+      </table>
+
+      <h3>Celery tasks (<span class="path">backend/app/tasks.py</span>)</h3>
+      <table>
+        <thead><tr><th>Task</th><th>Cadence</th><th>Does</th></tr></thead>
+        <tbody>
+          <tr><td><code>ingest_all</code></td><td>1 h (beat)</td><td>POST <code>/admin/mutate</code>, then enqueue every per-domain ingest, then <code>sync_optimization_events</code>, then CCOA/SCA.</td></tr>
+          <tr><td><code>ingest_billing_full</code></td><td>once (skip if &gt;100 historical rows)</td><td>Backfill from <code>BILLING_HISTORY_START_DATE</code>.</td></tr>
+          <tr><td><code>ingest_billing</code></td><td>1 h</td><td>Idempotent insert of last-30d rows (mock appends today's row each cycle).</td></tr>
+          <tr><td><code>ingest_compute / databases / caches / kubernetes / network / storage_ext / security</code></td><td>1 h</td><td>Per-domain UPSERT into <code>resources</code> / <code>security_checks</code>.</td></tr>
+          <tr><td><code>sync_optimization_events</code></td><td>1 h</td><td>Pull <code>/admin/mutations?since=last</code>, dedupe in app layer, INSERT into <code>optimization_events</code>.</td></tr>
+          <tr><td><code>run_ccoa</code></td><td>2 h</td><td>Replace open recommendations using <code>agents/checks/*</code>.</td></tr>
+          <tr><td><code>run_sca</code></td><td>2 h</td><td>Recompute IRS, append security recommendations.</td></tr>
+          <tr><td><code>refresh_context_cache</code></td><td>1 h</td><td>Build per-(role, slice) snapshots in Redis + per-(role, slice) Gemini CachedContent.</td></tr>
+        </tbody>
+      </table>
+
+      <h3>Agents (<span class="path">backend/app/agents/</span>)</h3>
+
+      <h4>CCOA — Cloud Cost Optimization Agent</h4>
+      <p>
+        <span class="path">ccoa.py</span> orchestrates the per-domain check modules in
+        <span class="path">agents/checks/</span>. Each check pulls resources from Postgres,
+        evaluates a rule, and inserts a <code>Recommendation</code> via the shared
+        <code>add_rec(...)</code> helper.
+      </p>
+      <p>
+        The <code>add_rec</code> helper in
+        <span class="path">checks/_helpers.py</span> caps savings at <strong>35% of the
+        resource's annual cost</strong> — reflects the enterprise reality that
+        well-managed estates rarely yield more than that per lever.
+      </p>
+      <pre><code>backend/app/agents/checks/
+├── _helpers.py     # add_rec(...) with per-resource savings cap (35%)
+├── compute.py      # idle, oversized, spot opportunity, IOPS, GPU, n1→e2 modernisation
+├── storage.py      # bucket tier, lifecycle rules, orphan disks, snapshot retention, versioned objects
+├── database.py     # SQL right-size, backup retention, PITR non-prod, public IP, BQ slot reservations, partition expiration
+├── cache.py        # Redis tier downgrade, Redis memory right-size, Memcached idle
+├── kubernetes.py   # node-pool right-size, autoscaling missing, regional CP non-prod, EOL upgrade, autopilot candidate
+├── network.py      # idle LB, unused IP, egress consolidation, CDN gap, NAT right-size, VPN→Interconnect
+├── commitment.py   # compute CUD, SQL CUD
+└── automation.py   # non-prod off-hours pause</code></pre>
+
+      <h4>SCA — Security &amp; Compliance Agent</h4>
+      <p>
+        <span class="path">sca.py</span> reads CIS findings from <code>security_checks</code>,
+        computes the IRS (Infrastructure Reliability Score) on a 0-100 scale, and emits
+        Recommendations for the failed controls — high/critical go to
+        <code>persona='techlead'</code>, the rest to <code>'devops'</code>.
+      </p>
+
+      <h4>IIAA — Infrastructure Intelligence &amp; Assistant Agent</h4>
+      <p>
+        <span class="path">iiaa.py</span> implements the three-stage Gemini pipeline and
+        multi-slice cache. See <a href="ai-pipeline.html">AI pipeline</a> for the deep
+        dive. Key surface:
+      </p>
+      <ul>
+        <li><code>IIAAAgent.answer(query, persona) → (markdown, data)</code></li>
+        <li><code>IIAAAgent.build_and_store_cache()</code> — called hourly by the beat schedule.</li>
+        <li><code>IIAAAgent._build_slice_snapshot(role, slice)</code> — the slicer.</li>
+      </ul>
+
+      <h3>API blueprints (<span class="path">backend/app/api/</span>)</h3>
+      <table>
+        <thead><tr><th>Blueprint</th><th>URL prefix</th><th>Highlights</th></tr></thead>
+        <tbody>
+          <tr><td><code>auth_bp</code></td><td><code>/v1/auth</code></td><td>Register (with <code>requested_role</code>), login (case-insensitive email), invite, accept-invite, demo-login.</td></tr>
+          <tr><td><code>users_bp</code></td><td><code>/v1/users</code></td><td>Admin CRUD; <code>is_admin</code> toggle; can't demote yourself.</td></tr>
+          <tr><td><code>tasks_bp</code></td><td><code>/v1/tasks</code></td><td>Task board; only Engineering Leads + Admins create / assign.</td></tr>
+          <tr><td><code>executive_bp</code></td><td><code>/v1/dashboard/executive</code></td><td>Dashboard, <code>cost-trend</code> (MoM + new-infra), service-breakdown, savings, security.</td></tr>
+          <tr><td><code>techlead_bp</code></td><td><code>/v1/dashboard/techlead</code></td><td>Dashboard, savings, security, reliability (real per-resource cost-deltas), optimization (theme buckets).</td></tr>
+          <tr><td><code>devops_bp</code></td><td><code>/v1/dashboard/devops</code></td><td>Dashboard, security, optimise, services (managed-svc tables with action column).</td></tr>
+          <tr><td><code>rec_bp</code></td><td><code>/v1/recommendations</code></td><td>List with filters; status update.</td></tr>
+          <tr><td><code>resources_bp</code></td><td><code>/v1/resources</code></td><td>Per-resource drilldown for the modal: metadata, metrics, security checks, recommendations, tasks.</td></tr>
+          <tr><td><code>query_bp</code></td><td><code>/v1/query</code></td><td>Chatbot entry-point that calls <code>IIAAAgent.answer()</code>.</td></tr>
+        </tbody>
+      </table>
+
+      <h2>Frontend modules</h2>
+
+      <h3>Pages by role</h3>
+      <table>
+        <thead><tr><th>Role</th><th>Pages</th><th>Notable widgets</th></tr></thead>
+        <tbody>
+          <tr>
+            <td><strong>Executive</strong></td>
+            <td><span class="path">pages/Executive/</span> — Dashboard, Savings, SavingsByCategory, Security</td>
+            <td>Forecast (Holt-Winters), GameCostBreakdown treemap, BudgetGauge, WhatIfScenarios slider, Regional scorecard with disk-by-category pills, <code>CostTrendPanel</code>.</td>
+          </tr>
+          <tr>
+            <td><strong>Engineering Lead</strong></td>
+            <td><span class="path">pages/TechLead/</span> — Dashboard, Reliability, Optimization, Savings, Security</td>
+            <td>IRS gauge, GKE EOL warnings, GPU heatmap, Reliability cards (real cost-delta), Optimization themes, <code>CostTrendPanel</code>.</td>
+          </tr>
+          <tr>
+            <td><strong>DevOps Engineer</strong></td>
+            <td><span class="path">pages/DevOps/</span> — Dashboard, Optimise, ManagedServices, StorageManagement, NetworkOptimisations, Security</td>
+            <td>Resource scatter (CPU vs $), per-service tables with hover tooltips for "Recommended Action" + CLI steps.</td>
+          </tr>
+        </tbody>
+      </table>
+
+      <h3>Shared components</h3>
+      <table>
+        <thead><tr><th>Component</th><th>Purpose</th></tr></thead>
+        <tbody>
+          <tr><td><span class="path">components/Layout/</span></td><td>Sidebar (per-role nav) + TopBar (role switcher).</td></tr>
+          <tr><td><span class="path">components/CostTrendPanel/</span></td><td>MoM bar+line chart + new-infra/realised-savings tables. Mounted on Executive AND Engineering Lead dashboards from the same component.</td></tr>
+          <tr><td><span class="path">components/ResourceDetailModal/</span></td><td>Right-side modal — overview, metrics, compliance, recommendations, tasks for any resource.</td></tr>
+          <tr><td><span class="path">components/TaskCreationModal/</span> + <span class="path">TaskPanel/</span></td><td>Task creation + Kanban board.</td></tr>
+          <tr><td><span class="path">components/ChatAssistant/</span></td><td>Floating Gemini chat — calls <code>/v1/query/submit</code>.</td></tr>
+          <tr><td><span class="path">components/common/MetricCard.jsx</span></td><td>The KPI box used everywhere.</td></tr>
+        </tbody>
+      </table>
+
+      <h3>State + API client</h3>
+      <ul>
+        <li><span class="path">store/index.js</span> — Zustand store: token, user, roles, activeRole, appName.</li>
+        <li><span class="path">services/api.js</span> — axios instance with JWT interceptor; one named export per blueprint (<code>authApi</code>, <code>executiveApi</code>, <code>techleadApi</code>, <code>devopsApi</code>, <code>tasksApi</code>, <code>resourcesApi</code>, <code>usersApi</code>, <code>queryApi</code>, <code>recsApi</code>, <code>servicesApi</code>).</li>
+      </ul>
+
+      <h2>Key invariants worth remembering</h2>
+      <div class="callout">
+        <strong>Internal role key vs label.</strong> The role key in DB / JWT / store /
+        routes is still <code>techlead</code> for backward compat. All user-visible labels
+        say "Engineering Lead". Never rename the key without a DB migration.
+      </div>
+      <div class="callout warn">
+        <strong>Demo emails must be lowercase.</strong>
+        <code>auth.py</code> normalises login input to lowercase before the DB lookup.
+        Postgres compares strings case-sensitively, so any seeded email with mixed case
+        becomes unreachable.
+      </div>
+      <div class="callout good">
+        <strong>Savings cap = 35 % of annual resource cost.</strong> Enforced inside
+        <code>checks/_helpers.add_rec(...)</code>. Prevents one rogue heuristic from
+        producing a $5 M number that distorts every dashboard.
+      </div>
+
+      <p>Continue to <a href="gcp-integration.html">GCP integration</a> or <a href="multi-cloud.html">AWS / Azure migration</a>.</p>
+    </main>
+  </div>
+</body>
+</html>

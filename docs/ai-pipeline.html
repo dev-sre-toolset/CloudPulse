@@ -1,0 +1,342 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>AI pipeline (IIAA) — CloudPulse docs</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="assets/styles.css">
+  <script src="https://cdn.jsdelivr.net/npm/mermaid@10/dist/mermaid.min.js"></script>
+  <script defer src="assets/site.js"></script>
+</head>
+<body>
+  <div class="app">
+    <aside class="sidebar">
+      <div class="brand">
+        <div class="logo">CP</div>
+        <div><span class="title">CloudPulse</span><span class="subtitle">Documentation</span></div>
+      </div>
+      <div class="section">Overview</div>
+      <nav><a href="index.html">Home</a></nav>
+      <div class="section">Architecture</div>
+      <nav>
+        <a href="architecture.html">System architecture</a>
+        <a href="data-flow.html">Data flow &amp; mutation</a>
+        <a href="ai-pipeline.html">AI pipeline (IIAA)</a>
+      </nav>
+      <div class="section">Code reference</div>
+      <nav><a href="modules.html">Module walkthrough</a></nav>
+      <div class="section">Cloud integration</div>
+      <nav>
+        <a href="gcp-integration.html">GCP integration</a>
+        <a href="multi-cloud.html">AWS / Azure migration</a>
+      </nav>
+    </aside>
+
+    <main class="main wide">
+      <div class="topbar"><div class="breadcrumb">Architecture · AI Pipeline</div></div>
+      <h1>The AI pipeline (IIAA)</h1>
+      <p class="lead">
+        IIAA — the Infrastructure Intelligence &amp; Assistant Agent — answers
+        free-text questions over the live infrastructure. Each question goes through three
+        Gemini calls of increasing specialisation, and the heavy analytical step is
+        anchored against one of five pre-built context slices to keep token usage low.
+      </p>
+
+      <h2>Three-stage pipeline</h2>
+
+      <div class="diagram">
+        <pre class="mermaid">
+flowchart LR
+    Q[User question]
+    R{Response<br/>cache hit?}
+    S1[Stage 1<br/>flash-lite<br/>parse intent]
+    SLICE{Pick<br/>cache slice}
+    S2[Stage 2<br/>pro<br/>analyse with context]
+    S3[Stage 3<br/>flash-lite<br/>format markdown]
+    OUT[Final answer]
+    CACHE[(Redis<br/>response cache 6h)]
+
+    Q --> R
+    R -- yes --> OUT
+    R -- no --> S1
+    S1 --> SLICE
+    SLICE --> S2
+    S2 --> S3
+    S3 --> CACHE
+    CACHE --> OUT
+
+    style S1 fill:#1f2331,stroke:#fbbf24
+    style S2 fill:#1f2331,stroke:#6366f1
+    style S3 fill:#1f2331,stroke:#fbbf24
+        </pre>
+        <p class="caption">flash-lite for cheap I/O, pro for heavy analysis, response cache short-circuits everything.</p>
+      </div>
+
+      <h3>Stage 1 — input router (<code>gemini-2.5-flash-lite</code>)</h3>
+      <p>
+        Takes the raw user question + role and returns a structured JSON brief. No
+        infrastructure context attached — pure question understanding.
+      </p>
+      <pre><code>{
+  "refined_query":  "...",            // rephrased in precise GCP terms
+  "intent":         "cost_analysis | security | rightsizing | ...",
+  "focus_areas":    ["compute", "billing", ...],
+  "cache_slice":    "billing | recommendations | infra | insights | comprehensive",
+  "clarifying_questions": ["...", "..."],
+  "assumptions":    ["..."],
+  "is_trivial":     false
+}</code></pre>
+
+      <h3>Stage 2 — analyst (<code>gemini-2.5-pro</code>)</h3>
+      <p>
+        The only stage that ingests the infrastructure snapshot. Picks the slice the input
+        router asked for, attaches it as <code>system_instruction</code>, and returns a
+        structured findings JSON:
+      </p>
+      <pre><code>{
+  "key_findings":    ["finding with exact figures from context", ...],
+  "supporting_metrics": { "metric_name": "value", ... },
+  "tradeoffs":       ["reliability vs cost trade-off", ...],   // techlead only
+  "caveats":         ["uncertainties / data gaps", ...],
+  "recommendations": ["specific action", ...]
+}</code></pre>
+      <p>
+        Stage 2 is where the Gemini context cache pays off — the 30 KB system prompt is
+        cached at Gemini, so subsequent stage-2 calls in the same hour only pay for the
+        question + findings tokens.
+      </p>
+
+      <h3>Stage 3 — formatter (<code>gemini-2.5-flash-lite</code>)</h3>
+      <p>
+        Takes only the brief + findings + role — no infrastructure context. Produces the
+        final markdown response with the strict three-section format the UI expects:
+      </p>
+      <pre><code>**Understanding**
+&lt;one-line restatement or assumption&gt;
+
+**Clarifying Questions**
+&lt;numbered list, or "None — the question is unambiguous."&gt;
+
+**Answer**
+&lt;at least 2-3 lines, role-appropriate tone, exact figures, bullets where useful&gt;</code></pre>
+
+      <h2>Why three stages, not one?</h2>
+      <table>
+        <thead>
+          <tr><th>Concern</th><th>Single-call approach</th><th>Three-stage approach</th></tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td>Token cost per question</td>
+            <td>Pays the 30 KB context every time on the most expensive model.</td>
+            <td>Pays the 30 KB context only on stage 2 (pro), and only the un-cached delta when the slice cache is warm.</td>
+          </tr>
+          <tr>
+            <td>Latency</td>
+            <td>One slow pro call (≈ 4-7 s).</td>
+            <td>Two fast lite calls (≈ 0.5 s each) bookending one pro call. Total comparable, latency on the hot cache path drops below 2 s.</td>
+          </tr>
+          <tr>
+            <td>Output format consistency</td>
+            <td>Pro often deviates from required structure under context pressure.</td>
+            <td>Stage 3 lite is dedicated to formatting, with no analytical work — much more reliable.</td>
+          </tr>
+          <tr>
+            <td>Failure isolation</td>
+            <td>One failure = no answer.</td>
+            <td>Stage 1 fail → single-call fallback. Stage 3 fail → hand-format the JSON. Always returns something.</td>
+          </tr>
+        </tbody>
+      </table>
+
+      <h2>Five context slices</h2>
+
+      <p>
+        Most questions only need one section of the snapshot. Splitting it lets us cache
+        each slice separately — both at Gemini (CachedContent) and at Redis (inline
+        fallback) — and lets the input router pick the smallest blob that can answer:
+      </p>
+
+      <table>
+        <thead>
+          <tr><th>Slice</th><th>Contents</th><th>Approx size</th><th>Used for</th></tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td><code>billing</code></td>
+            <td><code>billing</code> block: MTD, monthly trend, by-game, total projected savings</td>
+            <td>~2 KB</td>
+            <td>"What did we spend last month?", "Forecast next quarter"</td>
+          </tr>
+          <tr>
+            <td><code>recommendations</code></td>
+            <td>Open recommendations + savings rollup by category</td>
+            <td>~3 KB</td>
+            <td>"What should I do first?", "Where's the biggest waste?"</td>
+          </tr>
+          <tr>
+            <td><code>infra</code></td>
+            <td>Resource catalogue: compute, databases, caches, kubernetes, network, storage</td>
+            <td>~10-15 KB</td>
+            <td>"Which VMs are idle?", "Which Cloud SQL is over-provisioned?"</td>
+          </tr>
+          <tr>
+            <td><code>insights</code></td>
+            <td>IRS score + critical/high security findings + top-5 recs + savings rollup</td>
+            <td>~3 KB</td>
+            <td>"How are we doing on security?", "Top three risks"</td>
+          </tr>
+          <tr>
+            <td><code>comprehensive</code></td>
+            <td>Everything (the legacy full snapshot)</td>
+            <td>~30 KB</td>
+            <td>Anything the router can't classify, or cross-cutting questions</td>
+          </tr>
+        </tbody>
+      </table>
+
+      <h2>Fallback chain (per question)</h2>
+
+      <div class="diagram">
+        <pre class="mermaid">
+flowchart TD
+    A[Stage 2 begins<br/>slice = brief.cache_slice]
+    B{Slice cache<br/>warm?}
+    C[Use slice cache]
+    D{Slice snapshot<br/>in Redis?}
+    E[Inline slice<br/>snapshot]
+    F[Build slice live]
+    G{Comprehensive<br/>cache warm?}
+    H[Use comprehensive cache]
+    I[Inline full<br/>snapshot]
+    J[Return findings]
+    K[Return None<br/>→ single-call fallback]
+
+    A --> B
+    B -- yes --> C --> J
+    B -- no --> D
+    D -- yes --> E --> J
+    D -- no --> F --> J
+    F -- failed --> G
+    G -- yes --> H --> J
+    G -- no --> I
+    I -- ok --> J
+    I -- failed --> K
+        </pre>
+        <p class="caption">Four levels of fallback so the user always gets an answer if Gemini is reachable at all.</p>
+      </div>
+
+      <h2>Rate-limit budget</h2>
+      <p>
+        Free-tier Gemini gives ~5 RPM and ~20 RPD. Each user question now fires three
+        calls, so <code>_rate_limit_ok(needed=3)</code> short-circuits before stage 1 if
+        the budget can't fit a complete pipeline. Failures fall through to a graceful
+        message rather than producing a half-finished answer.
+      </p>
+
+      <pre><code># backend/app/agents/iiaa.py
+_RPM_LIMIT = 4    # stay 1 below hard limit (5/min)
+_RPD_LIMIT = 18   # leave 2 for cache creation tasks
+
+def _rate_limit_ok(needed: int = 1) -> bool:
+    # rolling 60-second window check + per-day counter
+    ...</code></pre>
+
+      <p>
+        On top of that, the <strong>response cache</strong> in Redis (key:
+        <code>persona:hash(question.lower)</code>, TTL 6 h) means repeated questions cost
+        zero RPD.
+      </p>
+
+      <h2>Cache lifecycle</h2>
+
+      <ol class="steps">
+        <li>
+          <strong>Hourly: <code>refresh_context_cache</code></strong> Celery task runs
+          <code>IIAAAgent.build_and_store_cache()</code> for each role.
+        </li>
+        <li>
+          For every <code>(role, slice)</code> pair, build the JSON snapshot and store it
+          in Redis under <code>iiaa:cache:{client}:snapshot:{role}:{slice}</code> (TTL ≈
+          70 min, slightly longer than the build interval to avoid stale gaps).
+        </li>
+        <li>
+          For every <code>(role, slice)</code> pair, attempt
+          <code>genai.caching.CachedContent.create(model=GEMINI_MODEL_PRO, ...)</code>.
+          Cache the returned name in Redis under
+          <code>iiaa:cache:{client}:slice:{role}:{slice}</code>.
+        </li>
+        <li>
+          On free-tier quota exhaustion (<code>quota</code> / <code>limit</code> in the
+          error message), <strong>stop</strong> creating further per-slice caches but
+          continue with whatever was built. The <code>comprehensive</code> slice is
+          attempted last so that even if the limit is hit mid-way the high-traffic slices
+          (<code>billing</code>, <code>infra</code>) are still cached.
+        </li>
+      </ol>
+
+      <div class="callout warn">
+        <strong>Heads-up.</strong> The Gemini free-tier limit on cache count is
+        undocumented and rate-of-change driven. The implementation logs every cache
+        create / failure with both the role and slice so you can grep
+        <code>celery-worker</code> logs for <code>cache create failed</code> to see which
+        slices are inline-only on a given day.
+      </div>
+
+      <h2>Worked example</h2>
+
+      <p><strong>Question:</strong> "Are any of our Cloud SQL instances over-provisioned?"</p>
+
+      <pre><code>// Stage 1 (flash-lite)
+{
+  "refined_query": "List Cloud SQL instances whose CPU and memory utilisation indicate over-provisioning relative to their tier.",
+  "intent": "rightsizing",
+  "focus_areas": ["database"],
+  "cache_slice": "infra",
+  "clarifying_questions": [],
+  "assumptions": ["Over-provisioned = sustained CPU < 30% AND memory < 50%."],
+  "is_trivial": false
+}
+
+// Stage 2 (pro) — slice = "infra", uses the warm cache
+{
+  "key_findings": [
+    "**db-galaxy-siege-prod-main** averages **18% CPU / 41% mem** on tier db-n1-highmem-8.",
+    "**db-racex-online-staging-main** averages **9% CPU / 35% mem** on db-n1-standard-8.",
+    "..."
+  ],
+  "supporting_metrics": { "candidates": 4 },
+  "tradeoffs": ["Single-tier downgrade saves ~45% of monthly cost; recovery RPO unchanged."],
+  "caveats": ["Connection-pool size not visible — verify before resizing."],
+  "recommendations": [
+    "Drop db-galaxy-siege-prod-main one tier with PITR retained.",
+    "Consolidate the two staging instances onto a single db-n1-standard-4."
+  ]
+}
+
+// Stage 3 (flash-lite) — formats into the three-section markdown
+**Understanding**
+You're asking which Cloud SQL instances run consistently below ~30% CPU and ~50% memory and could be downsized.
+
+**Clarifying Questions**
+None — the question is unambiguous.
+
+**Answer**
+Four candidates stand out:
+- **db-galaxy-siege-prod-main** — 18% CPU / 41% mem on db-n1-highmem-8 → drop one tier (~45% saving).
+- **db-racex-online-staging-main** — 9% CPU / 35% mem on db-n1-standard-8 → drop two tiers in non-prod.
+...
+Trade-off: single-tier downgrade keeps PITR and HA posture intact; verify your max
+connection-pool size before applying.</code></pre>
+
+      <p>
+        Continue to <a href="modules.html">Module walkthrough</a> to see where each stage
+        lives in code, or to <a href="gcp-integration.html">GCP integration</a> for swapping
+        the snapshot source.
+      </p>
+    </main>
+  </div>
+</body>
+</html>
