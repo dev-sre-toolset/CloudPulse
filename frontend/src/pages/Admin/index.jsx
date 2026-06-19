@@ -163,16 +163,21 @@ function PendingCard({ user }) {
   )
 }
 
-// ── Add cloud account modal ─────────────────────────────────────────────────
-function AddAccountModal({ onClose, onAdded }) {
-  const [form, setForm] = useState({ display_name: '', gcp_project_id: '', service_account_json: '' })
+// ── Add / edit cloud account modal ──────────────────────────────────────────
+function AddAccountModal({ account, onClose, onSaved }) {
+  const editing = !!account
+  const [form, setForm] = useState({
+    display_name: account?.display_name || '',
+    gcp_project_id: account?.gcp_project_id || '',
+    service_account_json: '',
+  })
   const [loading, setLoading] = useState(false)
   const [error, setError] = useState(null)
 
   const handleSubmit = async (e) => {
     e.preventDefault()
     setLoading(true); setError(null)
-    let sa = {}
+    let sa
     if (form.service_account_json.trim()) {
       try {
         sa = JSON.parse(form.service_account_json)
@@ -180,15 +185,18 @@ function AddAccountModal({ onClose, onAdded }) {
         setError('Service-account JSON is not valid JSON'); setLoading(false); return
       }
     }
+    const payload = {
+      display_name: form.display_name.trim() || undefined,
+      gcp_project_id: form.gcp_project_id.trim() || undefined,
+    }
+    // Only send the JSON when the user pasted one (blank = keep existing on edit).
+    if (sa !== undefined) payload.service_account_json = sa
     try {
-      await accountsApi.create({
-        display_name: form.display_name.trim() || undefined,
-        gcp_project_id: form.gcp_project_id.trim() || undefined,
-        service_account_json: sa,
-      })
-      onAdded?.(); onClose()
+      if (editing) await accountsApi.update(account.account_id, payload)
+      else         await accountsApi.create(payload)
+      onSaved?.(); onClose()
     } catch (err) {
-      setError(err.response?.data?.error || 'Failed to add account')
+      setError(err.response?.data?.error || `Failed to ${editing ? 'update' : 'add'} account`)
     } finally { setLoading(false) }
   }
 
@@ -196,7 +204,7 @@ function AddAccountModal({ onClose, onAdded }) {
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60">
       <div className="bg-surface-card border border-surface-border rounded-2xl p-6 w-full max-w-lg mx-4">
         <div className="flex items-center justify-between mb-5">
-          <h2 className="text-sm font-semibold text-white">Attach GCP Account</h2>
+          <h2 className="text-sm font-semibold text-white">{editing ? 'Edit GCP Account' : 'Attach GCP Account'}</h2>
           <button onClick={onClose} className="text-gray-500 hover:text-white"><X className="w-4 h-4" /></button>
         </div>
         <form onSubmit={handleSubmit} className="space-y-4">
@@ -218,9 +226,16 @@ function AddAccountModal({ onClose, onAdded }) {
             <label className="block text-xs text-gray-400 mb-1.5">Service-account JSON</label>
             <textarea value={form.service_account_json}
               onChange={(e) => setForm((p) => ({ ...p, service_account_json: e.target.value }))}
-              rows={7} placeholder='{ "type": "service_account", "project_id": "...", "client_email": "...", "private_key": "..." }'
+              rows={7}
+              placeholder={editing
+                ? 'Paste new JSON to replace credentials — leave blank to keep the existing one.'
+                : '{ "type": "service_account", "project_id": "...", "client_email": "...", "private_key": "..." }'}
               className="w-full font-mono bg-surface border border-surface-border rounded-lg px-3 py-2.5 text-xs text-white placeholder-gray-600 focus:outline-none focus:border-brand resize-y" />
-            <p className="text-[11px] text-gray-600 mt-1">Project ID / name default from the JSON when left blank. Stored as a config parameter; never displayed back.</p>
+            <p className="text-[11px] text-gray-600 mt-1">
+              {editing
+                ? 'Replacing the JSON or changing the project re-syncs this account.'
+                : 'Project ID / name default from the JSON when left blank. Stored as a config parameter; never displayed back.'}
+            </p>
           </div>
           {error && <p className="text-xs text-red-400">{error}</p>}
           <div className="flex gap-3 pt-1">
@@ -228,7 +243,7 @@ function AddAccountModal({ onClose, onAdded }) {
             <button type="submit" disabled={loading}
               className="flex-1 bg-brand hover:bg-brand-dark disabled:opacity-40 text-white text-sm font-medium py-2.5 rounded-xl transition-colors flex items-center justify-center gap-2">
               {loading ? <Loader2 className="w-4 h-4 animate-spin" /> : <Plus className="w-4 h-4" />}
-              {loading ? 'Attaching…' : 'Attach Account'}
+              {loading ? 'Saving…' : (editing ? 'Save Changes' : 'Attach Account')}
             </button>
           </div>
         </form>
@@ -242,6 +257,7 @@ function CloudAccountsCard() {
   const qc = useQueryClient()
   const { setAccounts } = useStore()
   const [showAdd, setShowAdd] = useState(false)
+  const [editAccount, setEditAccount] = useState(null)
 
   const { data, isLoading } = useQuery({
     queryKey: ['accounts'],
@@ -261,7 +277,10 @@ function CloudAccountsCard() {
 
   return (
     <div className="bg-surface-card border border-surface-border rounded-xl p-5">
-      {showAdd && <AddAccountModal onClose={() => setShowAdd(false)} onAdded={refresh} />}
+      {showAdd && <AddAccountModal onClose={() => setShowAdd(false)} onSaved={refresh} />}
+      {editAccount && (
+        <AddAccountModal account={editAccount} onClose={() => setEditAccount(null)} onSaved={refresh} />
+      )}
       <div className="flex items-center justify-between mb-4">
         <h2 className="text-sm font-semibold text-white flex items-center gap-2">
           <Cloud className="w-4 h-4 text-brand-light" /> Cloud Accounts
@@ -304,12 +323,18 @@ function CloudAccountsCard() {
                       : 'bg-surface-border text-gray-400'}`}>{a.status}</span>
                   </td>
                   <td className="py-3">
-                    <button onClick={() => {
-                        if (confirm(`Detach ${a.display_name} and delete its ingested data?`)) removeMut.mutate(a.account_id)
-                      }}
-                      className="text-gray-500 hover:text-red-400 transition-colors" title="Detach account">
-                      <Trash2 className="w-3.5 h-3.5" />
-                    </button>
+                    <div className="flex items-center gap-3">
+                      <button onClick={() => setEditAccount(a)}
+                        className="text-gray-500 hover:text-brand-light transition-colors" title="Edit account / credentials">
+                        Edit
+                      </button>
+                      <button onClick={() => {
+                          if (confirm(`Detach ${a.display_name} and delete its ingested data?`)) removeMut.mutate(a.account_id)
+                        }}
+                        className="text-gray-500 hover:text-red-400 transition-colors" title="Detach account">
+                        <Trash2 className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
                   </td>
                 </tr>
               ))}

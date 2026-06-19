@@ -37,6 +37,11 @@ class Config:
     BILLING_HISTORY_MONTHS = int(os.environ.get("BILLING_HISTORY_MONTHS", 14))
     DEFAULT_CLIENT_ID = "00000000-0000-0000-0000-000000000001"
 
+    # When false, skip seeding demo users + demo cloud accounts so the org starts
+    # empty — the first signup becomes admin and attaches accounts via the UI
+    # (the clean onboarding flow). Defaults true to preserve the populated demo.
+    SEED_DEMO_DATA = os.environ.get("SEED_DEMO_DATA", "true").lower() == "true"
+
     JWT_SECRET_KEY = os.environ.get("JWT_SECRET_KEY", "dev-secret-change-me")
     JWT_ACCESS_TOKEN_EXPIRES = 86400  # 24 hours
 

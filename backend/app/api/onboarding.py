@@ -12,10 +12,27 @@ from flask_jwt_extended import jwt_required, get_jwt
 
 from ..extensions import db
 from ..models import Client, CloudAccount, Resource, BillingData, SecurityCheck, IngestionLog
-from ..tasks import ingest_all, ingest_account
+from ..tasks import ingest_all, ingest_account, run_ccoa, run_sca
 from ..config import Config
 
 onboarding_bp = Blueprint("onboarding", __name__)
+
+
+def _sync_account(account_id):
+    """Ingest one account, then run the agents (org-wide) so recommendations/IRS
+    reflect the new data. Uses a Celery chain when available so the agents run
+    strictly after ingestion; falls back to inline sequential execution."""
+    try:
+        from celery import chain
+        chain(ingest_account.si(account_id), run_ccoa.si(), run_sca.si()).delay()
+        return "queued"
+    except Exception:
+        ingest_account(account_id)
+        try:
+            run_ccoa(); run_sca()
+        except Exception:
+            pass
+        return "inline"
 
 
 def _require_admin():
@@ -114,18 +131,82 @@ def create_account():
     db.session.add(acct)
     db.session.commit()
 
-    # Kick off the first ingest for just this account.
-    try:
-        task = ingest_account.delay(acct.account_id)
-        task_id = task.id
-    except Exception:
-        # If Celery isn't reachable, run inline so onboarding still completes.
-        ingest_account(acct.account_id)
-        task_id = None
+    # Kick off the first ingest + agent run for this account.
+    mode = _sync_account(acct.account_id)
     acct.status = "active"
     db.session.commit()
 
-    return jsonify({"account": _account_dict(acct), "ingest_task_id": task_id}), 201
+    return jsonify({"account": _account_dict(acct), "sync": mode}), 201
+
+
+def _parse_sa(data):
+    """Validate and normalise an optional service_account_json from the body.
+    Returns (sa_dict_or_None, error_response_or_None). None sa = 'not provided'."""
+    sa = data.get("service_account_json")
+    if sa in (None, "", {}):
+        return None, None
+    if isinstance(sa, str):
+        import json
+        try:
+            sa = json.loads(sa) if sa.strip() else {}
+        except ValueError:
+            return None, (jsonify({"error": "service_account_json is not valid JSON"}), 400)
+        if not sa:
+            return None, None
+    if sa.get("type") != "service_account" or not sa.get("project_id") or not sa.get("client_email"):
+        return None, (jsonify({
+            "error": "service_account_json must be a GCP service-account key "
+                     "(type=service_account with project_id and client_email)"
+        }), 400)
+    return sa, None
+
+
+@onboarding_bp.put("/accounts/<account_id>")
+@jwt_required()
+def update_account(account_id):
+    """Edit an existing account — display name, project id, billing account, and/or
+    the service-account JSON. The JSON is only replaced when a non-empty value is
+    supplied (so editing the name doesn't wipe stored credentials). Re-ingests when
+    the project or credentials change.
+    """
+    client_id, err = _require_admin()
+    if err:
+        return err
+    acct = CloudAccount.query.filter_by(client_id=client_id, account_id=account_id).first()
+    if not acct:
+        return jsonify({"error": "Account not found"}), 404
+
+    data = request.get_json(silent=True) or {}
+    sa, sa_err = _parse_sa(data)
+    if sa_err:
+        return sa_err
+
+    old_project = acct.gcp_project_id
+    new_project = (data.get("gcp_project_id") or (sa or {}).get("project_id") or old_project).strip()
+
+    # Guard the (client_id, gcp_project_id) uniqueness if the project changed.
+    if new_project != old_project and CloudAccount.query.filter_by(
+            client_id=client_id, gcp_project_id=new_project).first():
+        return jsonify({"error": f"Project {new_project} is already attached"}), 409
+
+    if "display_name" in data and data["display_name"].strip():
+        acct.display_name = data["display_name"].strip()
+    if "billing_account_id" in data:
+        acct.billing_account_id = (data.get("billing_account_id") or "").strip() or None
+    acct.gcp_project_id = new_project
+    if sa is not None:
+        acct.service_account_json = sa
+    if data.get("status") in ("active", "disabled"):
+        acct.status = data["status"]
+    db.session.commit()
+
+    # Re-ingest + retrain when the project or credentials changed (data source may differ).
+    reingested = False
+    if acct.status == "active" and (new_project != old_project or sa is not None):
+        _sync_account(acct.account_id)
+        reingested = True
+
+    return jsonify({"account": _account_dict(acct, with_stats=True), "reingested": reingested})
 
 
 @onboarding_bp.delete("/accounts/<account_id>")

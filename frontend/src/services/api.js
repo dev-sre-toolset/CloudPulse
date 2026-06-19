@@ -112,6 +112,7 @@ export const servicesApi = {
 export const accountsApi = {
   list:   ()      => api.get('/v1/onboarding/accounts'),
   create: (data)  => api.post('/v1/onboarding/accounts', data),
+  update: (id, data) => api.put(`/v1/onboarding/accounts/${id}`, data),
   remove: (id, hard = false) => api.delete(`/v1/onboarding/accounts/${id}`, { params: hard ? { hard: true } : {} }),
   reingest: ()    => api.post('/v1/onboarding/reingest'),
 }

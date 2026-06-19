@@ -96,7 +96,10 @@ def create_app(config_class=Config):
 
 
 def _seed(app):
-    """Seed demo data on first startup."""
+    """Seed demo data on first startup (unless SEED_DEMO_DATA is disabled)."""
+    if not Config.SEED_DEMO_DATA:
+        app.logger.info("SEED_DEMO_DATA=false — skipping demo users/accounts (clean onboarding mode)")
+        return
     try:
         from .seed import seed_demo_users, seed_cloud_accounts
         from .models import User, Client, CloudAccount

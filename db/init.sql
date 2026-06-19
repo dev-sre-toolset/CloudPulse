@@ -48,16 +48,9 @@ CREATE TABLE IF NOT EXISTS cloud_accounts (
 
 CREATE INDEX IF NOT EXISTS idx_accounts_client ON cloud_accounts(client_id);
 
--- Three demo accounts so the multi-account selector is populated out of the box.
-INSERT INTO cloud_accounts (account_id, client_id, display_name, gcp_project_id, billing_account_id, status)
-VALUES
-    ('00000000-0000-0000-0000-0000000000a1', '00000000-0000-0000-0000-000000000001',
-     'ScaleTech Prod',    'scaletech-prod',    '01A2B3-SCALETECH', 'active'),
-    ('00000000-0000-0000-0000-0000000000a2', '00000000-0000-0000-0000-000000000001',
-     'ScaleTech Staging', 'scaletech-staging', '01A2B3-SCALESTG',  'active'),
-    ('00000000-0000-0000-0000-0000000000a3', '00000000-0000-0000-0000-000000000001',
-     'NovaForge Prod',    'novaforge-prod',    '01A2B3-NOVAFORGE', 'active')
-ON CONFLICT DO NOTHING;
+-- Demo accounts are seeded by the backend (seed.py, gated by SEED_DEMO_DATA),
+-- not here — so SEED_DEMO_DATA=false yields a genuinely empty org on a fresh
+-- volume for the clean onboarding flow.
 
 -- ─── Resources ───────────────────────────────────────────────────────────────
 CREATE TABLE IF NOT EXISTS resources (
