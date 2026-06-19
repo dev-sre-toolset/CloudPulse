@@ -2,7 +2,7 @@
 import random
 from flask import Blueprint, jsonify
 
-from .common import GAME_TITLES, REGIONS, game_slug, utc_iso_now
+from .common import GAME_TITLES, REGIONS, game_slug, utc_iso_now, collection_for
 
 bp = Blueprint("gke_pools", __name__)
 
@@ -17,9 +17,9 @@ NODE_MACHINE_TYPES = {
 }
 
 
-def build_clusters():
+def build_clusters(seed: int = 5001):
     """~8 clusters with node pools, control-plane SKU, EOL tracking."""
-    rng = random.Random(5001)
+    rng = random.Random(seed)
     clusters = []
 
     def pool(cluster_name, name, role):
@@ -119,12 +119,12 @@ _CLUSTERS = build_clusters()
 @bp.get("/container/v2/projects/<project>/locations/-/clusters")
 def list_clusters_v2(project):
     """Expanded cluster list with node pools (v2 — keeps v1 intact in server.py)."""
-    return jsonify({"clusters": _CLUSTERS})
+    return jsonify({"clusters": collection_for(project, "gke_clusters", 5001, build_clusters)})
 
 
 @bp.get("/container/v2/projects/<project>/clusters/<name>/nodePools")
 def list_pools(project, name):
-    for c in _CLUSTERS:
+    for c in collection_for(project, "gke_clusters", 5001, build_clusters):
         if c["name"] == name:
             return jsonify({"nodePools": c["nodePools"]})
     return jsonify({"error": "Not found"}), 404

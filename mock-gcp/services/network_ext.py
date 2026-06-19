@@ -2,14 +2,14 @@
 import random
 from flask import Blueprint, jsonify
 
-from .common import GAME_TITLES, REGIONS, game_slug, utc_iso_now
+from .common import GAME_TITLES, REGIONS, game_slug, utc_iso_now, collection_for
 
 bp = Blueprint("network_ext", __name__)
 
 
-def build_static_ips():
+def build_static_ips(seed: int = 7001):
     """~25 static external IPs, ~15 unused (common waste pattern)."""
-    rng = random.Random(7001)
+    rng = random.Random(seed)
     ips = []
     # Used
     for game in GAME_TITLES:
@@ -59,8 +59,8 @@ def build_static_ips():
     return ips
 
 
-def build_nat_gateways():
-    rng = random.Random(7101)
+def build_nat_gateways(seed: int = 7101):
+    rng = random.Random(seed)
     gws = []
     for region in REGIONS:
         provisioned = rng.choice([64, 128, 256, 1024])
@@ -80,8 +80,8 @@ def build_nat_gateways():
     return gws
 
 
-def build_cdn_backends():
-    rng = random.Random(7201)
+def build_cdn_backends(seed: int = 7201):
+    rng = random.Random(seed)
     out = []
     for game in GAME_TITLES:
         cache_hit = rng.uniform(35, 92)
@@ -113,8 +113,8 @@ def build_cdn_backends():
     return out
 
 
-def build_vpn_tunnels():
-    rng = random.Random(7301)
+def build_vpn_tunnels(seed: int = 7301):
+    rng = random.Random(seed)
     out = []
     partners = ["corp-datacenter-1", "publisher-studio-a", "platform-partner-x"]
     for p in partners:
@@ -133,9 +133,9 @@ def build_vpn_tunnels():
     return out
 
 
-def build_detailed_egress():
+def build_detailed_egress(seed: int = 7401):
     """Per (source_region, destination_kind, tier) 30d egress totals."""
-    rng = random.Random(7401)
+    rng = random.Random(seed)
     records = []
     kinds = [
         # (dest_kind,   $/Gb,  label)
@@ -181,24 +181,29 @@ _EGRESS   = build_detailed_egress()
 
 @bp.get("/compute/v1/projects/<project>/aggregatedList/addresses")
 def list_addresses(project):
-    return jsonify({"items": _IPS, "total": len(_IPS)})
+    items = collection_for(project, "static_ips", 7001, build_static_ips)
+    return jsonify({"items": items, "total": len(items)})
 
 
 @bp.get("/compute/v1/projects/<project>/aggregatedList/routers/nats")
 def list_nats(project):
-    return jsonify({"items": _NATS, "total": len(_NATS)})
+    items = collection_for(project, "nats", 7101, build_nat_gateways)
+    return jsonify({"items": items, "total": len(items)})
 
 
 @bp.get("/cdn/v1/projects/<project>/backends")
 def list_cdn(project):
-    return jsonify({"items": _CDN, "total": len(_CDN)})
+    items = collection_for(project, "cdn", 7201, build_cdn_backends)
+    return jsonify({"items": items, "total": len(items)})
 
 
 @bp.get("/compute/v1/projects/<project>/aggregatedList/vpnTunnels")
 def list_vpns(project):
-    return jsonify({"items": _VPNS, "total": len(_VPNS)})
+    items = collection_for(project, "vpns", 7301, build_vpn_tunnels)
+    return jsonify({"items": items, "total": len(items)})
 
 
 @bp.get("/compute/v1/projects/<project>/detailedEgress")
 def list_detailed_egress(project):
-    return jsonify({"egress": _EGRESS, "total": len(_EGRESS)})
+    items = collection_for(project, "egress", 7401, build_detailed_egress)
+    return jsonify({"egress": items, "total": len(items)})

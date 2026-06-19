@@ -2,14 +2,14 @@
 import random
 from flask import Blueprint, jsonify
 
-from .common import GAME_TITLES, REGIONS, game_slug, utc_iso_now
+from .common import GAME_TITLES, REGIONS, game_slug, utc_iso_now, collection_for
 
 bp = Blueprint("loadbalancers", __name__)
 
 
-def build_load_balancers():
+def build_load_balancers(seed: int = 6001):
     """~12 LBs: 5 active game frontends, a few internal, a couple idle/legacy."""
-    rng = random.Random(6001)
+    rng = random.Random(seed)
     lbs = []
 
     # Game frontend HTTPS LBs — 1 global per game
@@ -95,13 +95,14 @@ _LBS = build_load_balancers()
 
 @bp.get("/compute/v1/projects/<project>/aggregatedList/loadBalancers")
 def list_lbs(project):
-    return jsonify({"items": _LBS, "total": len(_LBS)})
+    lbs = collection_for(project, "loadbalancers", 6001, build_load_balancers)
+    return jsonify({"items": lbs, "total": len(lbs)})
 
 
 @bp.get("/compute/v1/projects/<project>/aggregatedList/forwardingRules")
 def list_forwarding_rules(project):
     rules = []
-    for lb in _LBS:
+    for lb in collection_for(project, "loadbalancers", 6001, build_load_balancers):
         for i in range(lb["forwardingRuleCount"]):
             rules.append({
                 "name": f"{lb['name']}-fr-{i}",

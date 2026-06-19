@@ -27,6 +27,7 @@ from services import loadbalancers as _lb_mod
 from services import network_ext as _net_mod
 from services import storage_ext as _storage_mod
 from services import billing_ext as _billing_ext_mod
+from services.common import seed_for as _seed_for
 
 load_dotenv()
 
@@ -42,6 +43,37 @@ np.random.seed(42)
 
 PROJECT_ID = "scaletech-prod"
 BILLING_ACCOUNT = "01A2B3-SCALETECH"
+
+# ─── Multi-account support ─────────────────────────────────────────────────────
+# Each GCP project is a distinct "account". The base project keeps the original
+# fixed-seed dataset untouched; every other project reuses the SAME builders with
+# a project-derived seed, so it gets distinct-but-valid data for free (different
+# instance counts, costs, security pass-rates). Per-project state is namespaced in
+# state_store; the headline collections (instances, billing, security) and the
+# stateless generators below all key off the resolved project.
+KNOWN_PROJECTS = ["scaletech-prod", "scaletech-staging", "novaforge-prod"]
+
+# Billing endpoints key off a billing-account id rather than a project, so map
+# the demo billing accounts back to their project. Unknown accounts fall back to
+# the base project. The backend also passes ?project=<id> as a belt-and-braces hint.
+BILLING_ACCOUNT_TO_PROJECT = {
+    "01A2B3-SCALETECH":  "scaletech-prod",
+    "01A2B3-SCALESTG":   "scaletech-staging",
+    "01A2B3-NOVAFORGE":  "novaforge-prod",
+}
+
+
+def seed_for(project: str, base_seed: int) -> int:
+    """Deterministic per-project seed (shared with the service modules)."""
+    return _seed_for(project, base_seed)
+
+
+def resolve_billing_project() -> str:
+    """Resolve the project for a billing request from ?project= or the account map."""
+    proj = request.args.get("project")
+    if proj:
+        return proj
+    return BILLING_ACCOUNT_TO_PROJECT.get(request.view_args.get("account", ""), PROJECT_ID)
 
 # Customers usually negotiate ~15 % off list price (CUDs / EDP / committed use).
 # Per-resource override sits on the resource itself as `discountFactor`.
@@ -85,10 +117,10 @@ def make_instance_name(game, index, role):
     return f"{game_slug}-{role}-{index:03d}"
 
 
-def build_compute_instances():
+def build_compute_instances(seed: int = 42):
     """Generate 120+ realistic compute instances across games and regions."""
     instances = []
-    rng = random.Random(42)
+    rng = random.Random(seed)
     idx = 1
 
     # Game servers per region
@@ -204,18 +236,28 @@ def build_compute_instances():
 
 
 # Persisted on first build — subsequent restarts replay the same list with
-# whatever mutations Celery has applied.
+# whatever mutations Celery has applied. Built lazily per-project via
+# instances_for(); the base project is built eagerly here for the startup banner.
 _INSTANCES = state_store.load_or_build("instances", build_compute_instances)
 
 
-def build_billing_history(months: int = 14, start_date: str | None = None):
+def instances_for(project: str):
+    """Per-project instance list (base project reuses the eagerly-built one)."""
+    if project == PROJECT_ID:
+        return _INSTANCES
+    return state_store.load_or_build(
+        "instances", lambda: build_compute_instances(seed_for(project, 42)), project=project
+    )
+
+
+def build_billing_history(months: int = 14, start_date: str | None = None, seed: int = 99):
     """Generate realistic billing data with gaming seasonality (weekends, events).
 
     If ``start_date`` is supplied (ISO YYYY-MM-DD) we walk forward from that
     date to today — used for the historical back-fill from 2025-03-01.
     Otherwise we walk backwards ``months`` months from today.
     """
-    rng = random.Random(99)
+    rng = random.Random(seed)
     records = []
     today = date.today()
 
@@ -291,9 +333,20 @@ _BILLING = state_store.load_or_build(
 )
 
 
-def build_security_findings():
+def billing_for(project: str):
+    """Per-project billing history (base project reuses the eagerly-built one)."""
+    if project == PROJECT_ID:
+        return _BILLING
+    return state_store.load_or_build(
+        "billing",
+        lambda: build_billing_history(start_date=BILLING_HISTORY_START, seed=seed_for(project, 99)),
+        project=project,
+    )
+
+
+def build_security_findings(seed: int = 77):
     """Generate CIS benchmark findings across resources."""
-    rng = random.Random(77)
+    rng = random.Random(seed)
     findings = []
     cis_checks = [
         ("CIS-GCP-1.1",  "Ensure that corporate login credentials are used",            "identity",  "high",   "PASS"),
@@ -350,6 +403,15 @@ def build_security_findings():
 
 
 _SECURITY = state_store.load_or_build("security_findings", build_security_findings)
+
+
+def security_for(project: str):
+    """Per-project security findings (base project reuses the eagerly-built one)."""
+    if project == PROJECT_ID:
+        return _SECURITY
+    return state_store.load_or_build(
+        "security_findings", lambda: build_security_findings(seed_for(project, 77)), project=project
+    )
 
 
 # ── Mirror extended-service collections into the state store ─────────────────
@@ -423,7 +485,8 @@ def get_metric_timeseries(resource_name, metric_type, hours=24):
 
 @app.get("/health")
 def health():
-    return jsonify({"status": "ok", "service": "mock-gcp", "project": PROJECT_ID})
+    return jsonify({"status": "ok", "service": "mock-gcp", "project": PROJECT_ID,
+                    "available_projects": KNOWN_PROJECTS})
 
 
 # ── Compute Engine ─────────────────────────────────────────────────────────────
@@ -431,7 +494,7 @@ def health():
 def list_instances(project):
     """Returns all VM instances grouped by zone (GCP aggregatedList format)."""
     items = {}
-    for inst in _INSTANCES:
+    for inst in instances_for(project):
         zone = inst["zone"].replace("zones/", "")
         key = f"zones/{zone}"
         if key not in items:
@@ -443,7 +506,7 @@ def list_instances(project):
 
 @app.get("/compute/v1/projects/<project>/zones/<zone>/instances/<name>")
 def get_instance(project, zone, name):
-    for inst in _INSTANCES:
+    for inst in instances_for(project):
         if inst["name"] == name:
             return jsonify(inst)
     return jsonify({"error": "Not found"}), 404
@@ -451,9 +514,9 @@ def get_instance(project, zone, name):
 
 @app.get("/compute/v1/projects/<project>/aggregatedList/disks")
 def list_disks(project):
-    rng = random.Random(55)
+    rng = random.Random(seed_for(project, 55))
     disks = []
-    for inst in _INSTANCES:
+    for inst in instances_for(project):
         disks.append({
             "name": f"{inst['name']}-boot",
             "sizeGb": inst.get("diskSizeGb", 200),
@@ -488,9 +551,9 @@ def time_series(project):
 @app.get("/monitoring/v3/projects/<project>/summary")
 def monitoring_summary(project):
     """Aggregate resource utilization summary for all instances."""
-    rng = random.Random(88)
+    rng = random.Random(seed_for(project, 88))
     summary = []
-    for inst in _INSTANCES:
+    for inst in instances_for(project):
         if inst.get("status") != "RUNNING":
             continue
         cpu = inst.get("currentCpuUtilization", rng.uniform(10, 90))
@@ -526,7 +589,7 @@ def billing_reports(account):
     """Return all billing records; client can filter by date range."""
     start = request.args.get("start")
     end = request.args.get("end")
-    records = _BILLING
+    records = billing_for(resolve_billing_project())
     if start:
         records = [r for r in records if r["date"] >= start]
     if end:
@@ -538,7 +601,7 @@ def billing_reports(account):
 def billing_summary(account):
     """Monthly aggregated costs."""
     monthly = {}
-    for r in _BILLING:
+    for r in billing_for(resolve_billing_project()):
         ym = r["date"][:7]
         if ym not in monthly:
             monthly[ym] = {"period": ym, "total": 0, "by_type": {}, "by_game": {}, "by_region": {}}
@@ -558,7 +621,7 @@ def billing_summary(account):
 @app.get("/cloudasset/v1/projects/<project>/assets")
 def list_assets(project):
     assets = []
-    for inst in _INSTANCES:
+    for inst in instances_for(project):
         assets.append({
             "name": f"//compute.googleapis.com/projects/{project}/zones/{inst['zone']}/instances/{inst['name']}",
             "assetType": "compute.googleapis.com/Instance",
@@ -569,16 +632,18 @@ def list_assets(project):
 
 @app.get("/security/v1/projects/<project>/findings")
 def security_findings(project):
-    return jsonify({"findings": _SECURITY, "total": len(_SECURITY)})
+    findings = security_for(project)
+    return jsonify({"findings": findings, "total": len(findings)})
 
 
 @app.get("/security/v1/projects/<project>/summary")
 def security_summary(project):
-    total = len(_SECURITY)
+    security = security_for(project)
+    total = len(security)
     by_status = {}
     by_severity = {}
     by_category = {}
-    for f in _SECURITY:
+    for f in security:
         s = f["status"]
         by_status[s] = by_status.get(s, 0) + 1
         sev = f["severity"]
@@ -601,7 +666,7 @@ def security_summary(project):
 # ── KMS / IAM ─────────────────────────────────────────────────────────────────
 @app.get("/iam/v1/projects/<project>/serviceAccounts")
 def service_accounts(project):
-    rng = random.Random(33)
+    rng = random.Random(seed_for(project, 33))
     sas = []
     for game in GAME_TITLES:
         game_slug = game.lower().replace(" ", "-")
@@ -646,7 +711,7 @@ def list_buckets():
 # ── GKE Clusters ──────────────────────────────────────────────────────────────
 @app.get("/container/v1/projects/<project>/locations/-/clusters")
 def list_clusters(project):
-    rng = random.Random(22)
+    rng = random.Random(seed_for(project, 22))
     clusters = []
     for region in REGIONS:
         game = rng.choice(GAME_TITLES)
@@ -670,7 +735,7 @@ def list_clusters(project):
 # ── Egress / Network ──────────────────────────────────────────────────────────
 @app.get("/compute/v1/projects/<project>/aggregatedList/networkUsage")
 def network_usage(project):
-    rng = random.Random(66)
+    rng = random.Random(seed_for(project, 66))
     usage = []
     for src_region in REGIONS:
         for dst_region in REGIONS:
@@ -692,7 +757,7 @@ def network_usage(project):
 # ── Spot Instance Savings ─────────────────────────────────────────────────────
 @app.get("/compute/v1/projects/<project>/spotSavings")
 def spot_savings(project):
-    rng = random.Random(11)
+    rng = random.Random(seed_for(project, 11))
     records = []
     today = date.today()
     for m in range(12, 0, -1):
@@ -720,18 +785,25 @@ def spot_savings(project):
 
 @app.post("/admin/mutate")
 def admin_mutate():
-    """Apply a small bounded mutation to the persisted state.
+    """Apply a small bounded mutation to a project's persisted state.
 
-    Idempotent in the sense that calling it twice in a row is fine — the
-    mutation magnitude is small. Returns a per-collection diff summary so the
-    caller can log what changed.
+    Accepts ?project=<id> (defaults to the base project). Idempotent in the
+    sense that calling it twice in a row is fine — the mutation magnitude is
+    small. Returns a per-collection diff summary so the caller can log what
+    changed. The backend calls this once per account at the start of each
+    ingest cycle.
     """
+    project = request.args.get("project", PROJECT_ID)
+    # Ensure the project's headline collections exist before drifting them.
+    instances_for(project)
+    billing_for(project)
     rng = random.Random()  # non-deterministic — drift should differ each call
     summary = {
-        "compute":   state_store.mutate_compute(rng),
-        "managed":   state_store.mutate_managed(rng),
-        "storage":   state_store.mutate_storage(rng),
-        "billing":   state_store.mutate_billing(rng),
+        "project":   project,
+        "compute":   state_store.mutate_compute(rng, project=project),
+        "managed":   state_store.mutate_managed(rng, project=project),
+        "storage":   state_store.mutate_storage(rng, project=project),
+        "billing":   state_store.mutate_billing(rng, project=project),
         "at":        datetime.utcnow().isoformat() + "Z",
     }
     state_store.persist()
@@ -740,11 +812,12 @@ def admin_mutate():
 
 @app.get("/admin/mutations")
 def admin_mutations():
-    """Return the mutation log (filtered by since=ISO and kinds=csv)."""
+    """Return a project's mutation log (filtered by since=ISO and kinds=csv)."""
+    project = request.args.get("project", PROJECT_ID)
     since = request.args.get("since")
     kinds = request.args.get("kinds")
     kinds_t = tuple(kinds.split(",")) if kinds else None
-    return jsonify({"events": state_store.get_mutation_log(since=since, kinds=kinds_t)})
+    return jsonify({"events": state_store.get_mutation_log(since=since, kinds=kinds_t, project=project)})
 
 
 @app.get("/admin/state-info")

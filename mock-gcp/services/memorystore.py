@@ -2,14 +2,14 @@
 import random
 from flask import Blueprint, jsonify
 
-from .common import GAME_TITLES, REGIONS, game_slug, utc_iso_now
+from .common import GAME_TITLES, REGIONS, game_slug, utc_iso_now, collection_for
 
 bp = Blueprint("memorystore", __name__)
 
 
-def build_redis_instances():
+def build_redis_instances(seed: int = 3001):
     """~15 Redis instances — leaderboard cache, session cache, matchmaking queues."""
-    rng = random.Random(3001)
+    rng = random.Random(seed)
     instances = []
 
     roles = [
@@ -60,9 +60,9 @@ def build_redis_instances():
     return instances
 
 
-def build_memcached_instances():
+def build_memcached_instances(seed: int = 3101):
     """~5 Memcached for legacy session stores."""
-    rng = random.Random(3101)
+    rng = random.Random(seed)
     out = []
     for game in GAME_TITLES:
         if rng.random() > 0.5:
@@ -90,9 +90,11 @@ _MEMCACHED = build_memcached_instances()
 
 @bp.get("/redis/v1/projects/<project>/locations/-/instances")
 def list_redis(project):
-    return jsonify({"instances": _REDIS, "totalSize": len(_REDIS)})
+    items = collection_for(project, "redis_instances", 3001, build_redis_instances)
+    return jsonify({"instances": items, "totalSize": len(items)})
 
 
 @bp.get("/memcache/v1/projects/<project>/locations/-/instances")
 def list_memcached(project):
-    return jsonify({"instances": _MEMCACHED, "totalSize": len(_MEMCACHED)})
+    items = collection_for(project, "memcached_instances", 3101, build_memcached_instances)
+    return jsonify({"instances": items, "totalSize": len(items)})

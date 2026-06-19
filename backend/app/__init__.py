@@ -78,6 +78,15 @@ def create_app(config_class=Config):
             db.session.execute(text(
                 "ALTER TABLE users ADD COLUMN IF NOT EXISTS status VARCHAR(20) DEFAULT 'active'"
             ))
+            # Multi-account: stamp every data-bearing table with the owning account.
+            # Nullable so pre-existing rows survive; backfilled to the default
+            # account in _seed() below.
+            for tbl in ("resources", "billing_data", "recommendations",
+                        "security_checks", "ingestion_log", "optimization_events"):
+                db.session.execute(text(
+                    f"ALTER TABLE {tbl} ADD COLUMN IF NOT EXISTS account_id UUID "
+                    f"REFERENCES cloud_accounts(account_id)"
+                ))
             db.session.commit()
         except Exception:
             db.session.rollback()
@@ -89,8 +98,9 @@ def create_app(config_class=Config):
 def _seed(app):
     """Seed demo data on first startup."""
     try:
-        from .seed import seed_demo_users
-        from .models import User, Client
+        from .seed import seed_demo_users, seed_cloud_accounts
+        from .models import User, Client, CloudAccount
         seed_demo_users(db, User, Client)
+        seed_cloud_accounts(db, CloudAccount)
     except Exception as exc:
         app.logger.warning("Seed skipped: %s", exc)

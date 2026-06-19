@@ -18,6 +18,7 @@ function load(key, parse = false) {
 const storedUser  = load('cco_user', true)
 const storedRoles = load('cco_roles', true) || (storedUser ? [storedUser.role].filter(Boolean) : [])
 const storedActive = load('cco_active_role') || lowestRole(storedRoles) || storedUser?.role || null
+const storedAccount = load('cco_active_account') || 'all'
 
 const useStore = create((set, get) => ({
   user:       storedUser,
@@ -25,6 +26,8 @@ const useStore = create((set, get) => ({
   roles:      storedRoles,       // all assigned roles e.g. ["techlead","devops"]
   activeRole: storedActive,      // currently viewed role
   appName:    load('cco_app_name') || 'CloudPulse',
+  accounts:        [],           // [{account_id, display_name, gcp_project_id, ...}]
+  activeAccountId: storedAccount, // 'all' (aggregated) or a CloudAccount.account_id
 
   setAuth: (user, token) => {
     const roles  = user.roles?.length ? user.roles : [user.role].filter(Boolean)
@@ -43,15 +46,24 @@ const useStore = create((set, get) => ({
     set({ activeRole: role })
   },
 
+  setAccounts: (accounts) => set({ accounts: accounts || [] }),
+
+  setActiveAccount: (accountId) => {
+    const id = accountId || 'all'
+    localStorage.setItem('cco_active_account', id)
+    set({ activeAccountId: id })
+  },
+
   setAppName: (name) => {
     localStorage.setItem('cco_app_name', name)
     set({ appName: name })
   },
 
   logout: () => {
-    ['cco_user','cco_token','cco_roles','cco_active_role','cco_persona','cco_app_name']
+    ['cco_user','cco_token','cco_roles','cco_active_role','cco_persona','cco_app_name','cco_active_account']
       .forEach((k) => localStorage.removeItem(k))
-    set({ user: null, token: null, roles: [], activeRole: null, appName: 'CloudPulse' })
+    set({ user: null, token: null, roles: [], activeRole: null, appName: 'CloudPulse',
+          accounts: [], activeAccountId: 'all' })
   },
 }))
 

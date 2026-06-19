@@ -8,6 +8,18 @@ const api = axios.create({ baseURL: BASE })
 api.interceptors.request.use((cfg) => {
   const token = localStorage.getItem('cco_token')
   if (token) cfg.headers.Authorization = `Bearer ${token}`
+
+  // Inject the selected account into account-scoped endpoints. 'all' (or unset)
+  // means the aggregated view, so we omit the param and let the backend return
+  // org-wide data. Account management endpoints are intentionally excluded.
+  const url = cfg.url || ''
+  const scoped = /\/v1\/(dashboard|recommendations|query)\b/.test(url)
+  if (scoped) {
+    const acct = localStorage.getItem('cco_active_account')
+    if (acct && acct !== 'all') {
+      cfg.params = { ...(cfg.params || {}), account_id: acct }
+    }
+  }
   return cfg
 })
 
@@ -94,6 +106,14 @@ export const recsApi = {
 // ── Extended services (new DevOps pages) ──────────────────────────────────────
 export const servicesApi = {
   all: () => api.get('/v1/dashboard/devops/services'),
+}
+
+// ── Cloud accounts (admin onboarding) ─────────────────────────────────────────
+export const accountsApi = {
+  list:   ()      => api.get('/v1/onboarding/accounts'),
+  create: (data)  => api.post('/v1/onboarding/accounts', data),
+  remove: (id, hard = false) => api.delete(`/v1/onboarding/accounts/${id}`, { params: hard ? { hard: true } : {} }),
+  reingest: ()    => api.post('/v1/onboarding/reingest'),
 }
 
 export default api

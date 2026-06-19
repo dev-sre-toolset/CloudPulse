@@ -39,7 +39,16 @@ log = logging.getLogger(__name__)
 STATE_DIR  = Path(os.environ.get("MOCK_GCP_STATE_DIR", "/data"))
 STATE_FILE = STATE_DIR / "mock_gcp_state.json"
 
+# The original (single-tenant) dataset lives under this project id. When the
+# on-disk state predates multi-account support we migrate it under this key.
+BASE_PROJECT = os.environ.get("MOCK_GCP_BASE_PROJECT", "scaletech-prod")
+
+# Collection names that, if found at the top level of an old state file, signal
+# the legacy flat (single-project) layout that needs migrating.
+_LEGACY_KEYS = {"instances", "billing", "security_findings", "mutation_log"}
+
 _lock      = threading.Lock()
+# New layout: {project_id: {collection_name: data}}
 _state: dict[str, Any] = {}
 _loaded    = False
 
@@ -59,10 +68,15 @@ def _load_disk() -> dict:
         return {}
     try:
         with STATE_FILE.open("r") as fh:
-            return json.load(fh)
+            raw = json.load(fh)
     except Exception as e:
         log.warning("could not parse %s (%s), starting fresh", STATE_FILE, e)
         return {}
+    # Migrate legacy flat layout → nested under BASE_PROJECT.
+    if raw and _LEGACY_KEYS & set(raw.keys()):
+        log.info("state_store: migrating legacy flat state under project %s", BASE_PROJECT)
+        return {BASE_PROJECT: raw}
+    return raw
 
 
 def _flush_disk() -> None:
@@ -84,29 +98,42 @@ def _ensure_loaded() -> None:
         _loaded = True
 
 
-def load_or_build(name: str, factory: Callable[[], Any]) -> Any:
-    """Return the persisted value for ``name``, or build + save + return it."""
+def _proj(project: str) -> dict:
+    """Return the (mutable) collections dict for a project, creating it lazily."""
+    return _state.setdefault(project, {})
+
+
+def projects() -> list[str]:
+    """List the project ids that currently have state built."""
     _ensure_loaded()
-    if name in _state:
-        return _state[name]
+    return sorted(_state.keys())
+
+
+def load_or_build(name: str, factory: Callable[[], Any], project: str = BASE_PROJECT) -> Any:
+    """Return the persisted value for ``project/name``, or build + save + return it."""
+    _ensure_loaded()
+    bucket = _proj(project)
+    if name in bucket:
+        return bucket[name]
     with _lock:
-        if name in _state:
-            return _state[name]
-        log.info("state_store: building %s for the first time", name)
-        _state[name] = factory()
+        bucket = _proj(project)
+        if name in bucket:
+            return bucket[name]
+        log.info("state_store: building %s for project %s for the first time", name, project)
+        bucket[name] = factory()
         _flush_disk()
-        return _state[name]
+        return bucket[name]
 
 
-def get(name: str, default: Any = None) -> Any:
+def get(name: str, default: Any = None, project: str = BASE_PROJECT) -> Any:
     _ensure_loaded()
-    return _state.get(name, default)
+    return _proj(project).get(name, default)
 
 
-def set_value(name: str, value: Any) -> None:
+def set_value(name: str, value: Any, project: str = BASE_PROJECT) -> None:
     _ensure_loaded()
     with _lock:
-        _state[name] = value
+        _proj(project)[name] = value
         _flush_disk()
 
 
@@ -128,10 +155,10 @@ def _now_iso() -> str:
     return datetime.now(timezone.utc).replace(tzinfo=None).isoformat() + "Z"
 
 
-def _record_mutation(kind: str, **payload) -> None:
-    """Append a row to the mutation_log so we can reconstruct what changed
-    between any two ingest cycles. Used by the new-infra-cost panel."""
-    log_entries = _state.setdefault("mutation_log", [])
+def _record_mutation(kind: str, project: str = BASE_PROJECT, **payload) -> None:
+    """Append a row to the project's mutation_log so we can reconstruct what
+    changed between any two ingest cycles. Used by the new-infra-cost panel."""
+    log_entries = _proj(project).setdefault("mutation_log", [])
     log_entries.append({"at": _now_iso(), "kind": kind, **payload})
     # Keep the log bounded — last 5 000 events is plenty for 1y at hourly cadence
     if len(log_entries) > 5000:
@@ -148,10 +175,11 @@ def _drift(value: float, *, pct: float, rng: random.Random,
     return round(out, 4)
 
 
-def mutate_compute(rng: random.Random) -> dict:
+def mutate_compute(rng: random.Random, project: str = BASE_PROJECT) -> dict:
     """Drift compute utilisation, occasionally stop/start an instance,
     occasionally provision a brand-new VM (tracked in mutation_log)."""
-    instances = _state.get("instances") or []
+    bucket = _proj(project)
+    instances = bucket.get("instances") or []
     summary = {"drifted": 0, "stopped": 0, "started": 0, "provisioned": 0, "decommissioned": 0}
     for inst in instances:
         if inst.get("status") == "RUNNING":
@@ -171,11 +199,11 @@ def mutate_compute(rng: random.Random) -> dict:
         if inst.get("status") == "RUNNING" and roll < 0.015:
             inst["status"] = "TERMINATED"
             summary["stopped"] += 1
-            _record_mutation("instance_stopped", name=inst["name"], region=inst.get("region"))
+            _record_mutation("instance_stopped", project, name=inst["name"], region=inst.get("region"))
         elif inst.get("status") == "TERMINATED" and roll < 0.015:
             inst["status"] = "RUNNING"
             summary["started"] += 1
-            _record_mutation("instance_started", name=inst["name"], region=inst.get("region"))
+            _record_mutation("instance_started", project, name=inst["name"], region=inst.get("region"))
 
     # Occasional brand-new provision — keeps the "new infra cost" panel alive.
     if rng.random() < 0.30:
@@ -216,7 +244,7 @@ def mutate_compute(rng: random.Random) -> dict:
         summary["provisioned"] += 1
         monthly_cost = new_inst["hourlyCost"] * 730 * new_inst.get("discountFactor", 1.0)
         _record_mutation(
-            "instance_provisioned",
+            "instance_provisioned", project,
             name=new_inst["name"], region=region, machine_type=mtype,
             monthly_cost=round(monthly_cost, 2), category="compute",
         )
@@ -227,17 +255,18 @@ def mutate_compute(rng: random.Random) -> dict:
         victim = rng.choice(stopped)
         instances.remove(victim)
         summary["decommissioned"] += 1
-        _record_mutation("instance_decommissioned", name=victim["name"], region=victim.get("region"))
+        _record_mutation("instance_decommissioned", project, name=victim["name"], region=victim.get("region"))
 
-    _state["instances"] = instances
+    bucket["instances"] = instances
     return summary
 
 
-def mutate_managed(rng: random.Random) -> dict:
+def mutate_managed(rng: random.Random, project: str = BASE_PROJECT) -> dict:
     """Drift CPU/mem/usage on Cloud SQL, Redis, Memcached, GKE node pools."""
+    bucket = _proj(project)
     summary = {"sql": 0, "redis": 0, "memcached": 0, "gke_pools": 0}
     for k in ("sql_instances", "redis_instances", "memcached_instances"):
-        for r in _state.get(k, []):
+        for r in bucket.get(k, []):
             if "currentCpuUtilization" in r:
                 r["currentCpuUtilization"] = _drift(r["currentCpuUtilization"], pct=0.08, rng=rng, lo=0, hi=100)
             if "currentMemoryUtilization" in r:
@@ -247,7 +276,7 @@ def mutate_managed(rng: random.Random) -> dict:
             summary[k.split("_")[0]] = summary.get(k.split("_")[0], 0) + 1
 
     # GKE node pools live nested inside each cluster's `nodePools` list.
-    for cluster in _state.get("gke_clusters", []):
+    for cluster in bucket.get("gke_clusters", []):
         for pool in cluster.get("nodePools") or []:
             if "currentCpuUtilization" in pool:
                 pool["currentCpuUtilization"] = _drift(pool["currentCpuUtilization"], pct=0.08, rng=rng, lo=0, hi=100)
@@ -256,7 +285,7 @@ def mutate_managed(rng: random.Random) -> dict:
             summary["gke_pools"] += 1
 
     # Occasional Redis tier downgrade (operator implemented an optimisation)
-    redis = _state.get("redis_instances", [])
+    redis = bucket.get("redis_instances", [])
     if redis and rng.random() < 0.05:
         target = rng.choice(redis)
         if target.get("tier") == "STANDARD_HA":
@@ -265,14 +294,14 @@ def mutate_managed(rng: random.Random) -> dict:
             target["monthlyCost"] = round(old_cost * 0.40, 2)
             saving = round(old_cost - target["monthlyCost"], 2)
             _record_mutation(
-                "redis_downgraded", name=target["name"], region=target.get("region"),
+                "redis_downgraded", project, name=target["name"], region=target.get("region"),
                 monthly_saving=saving, category="cache",
             )
 
     # Occasional GKE pool resize (walk into the nested pools)
     if rng.random() < 0.10:
         candidate_pools = []
-        for cluster in _state.get("gke_clusters", []):
+        for cluster in bucket.get("gke_clusters", []):
             for pool in cluster.get("nodePools") or []:
                 if int(pool.get("currentNodeCount", 0) or 0) >= 4:
                     candidate_pools.append((cluster, pool))
@@ -285,7 +314,7 @@ def mutate_managed(rng: random.Random) -> dict:
             pool["currentNodeCount"] = new_count
             pool["monthlyCost"] = new_cost
             _record_mutation(
-                "gke_pool_scaled_down",
+                "gke_pool_scaled_down", project,
                 name=f"{cluster['name']}/{pool['name']}", region=cluster.get("location"),
                 from_nodes=nodes, to_nodes=new_count,
                 monthly_saving=round(old_cost - new_cost, 2), category="kubernetes",
@@ -293,26 +322,27 @@ def mutate_managed(rng: random.Random) -> dict:
     return summary
 
 
-def mutate_storage(rng: random.Random) -> dict:
+def mutate_storage(rng: random.Random, project: str = BASE_PROJECT) -> dict:
     """Drift bucket access ages; occasionally mark an orphan disk as deleted."""
+    bucket = _proj(project)
     summary = {"buckets_aged": 0, "orphan_disks_deleted": 0}
-    for b in _state.get("buckets", []):
+    for b in bucket.get("buckets", []):
         b["lastAccessDays"] = max(0, int(b.get("lastAccessDays", 0)) + rng.choice([-1, 0, 1, 1]))
         summary["buckets_aged"] += 1
-    disks = _state.get("orphan_disks", [])
+    disks = bucket.get("orphan_disks", [])
     if disks and rng.random() < 0.10:
         victim = rng.choice(disks)
         disks.remove(victim)
         summary["orphan_disks_deleted"] += 1
         saving = float(victim.get("monthlyCost", 0) or 0)
         _record_mutation(
-            "orphan_disk_deleted", name=victim.get("name"), region=victim.get("region"),
+            "orphan_disk_deleted", project, name=victim.get("name"), region=victim.get("region"),
             monthly_saving=saving, category="storage",
         )
     return summary
 
 
-def mutate_billing(rng: random.Random) -> dict:
+def mutate_billing(rng: random.Random, project: str = BASE_PROJECT) -> dict:
     """Append today's billing rows if they're missing.
 
     Real GCP billing surfaces yesterday's data the next morning; here we just
@@ -320,7 +350,8 @@ def mutate_billing(rng: random.Random) -> dict:
     panels keep moving.
     """
     from server import GAME_TITLES, REGIONS  # avoid cycle
-    rows = _state.get("billing", [])
+    bucket = _proj(project)
+    rows = bucket.get("billing", [])
     today = date.today()
     have = {(r["date"], r["cost_type"], r["game_title"], r["region"]) for r in rows}
 
@@ -350,14 +381,15 @@ def mutate_billing(rng: random.Random) -> dict:
                         "cost": cost, "currency": "USD",
                     })
                     appended += 1
-    _state["billing"] = rows
+    bucket["billing"] = rows
     return {"appended_today": appended}
 
 
-def get_mutation_log(since: str | None = None, kinds: tuple[str, ...] | None = None) -> list[dict]:
-    """Return mutation events. ``since`` is an ISO timestamp / date prefix."""
+def get_mutation_log(since: str | None = None, kinds: tuple[str, ...] | None = None,
+                     project: str = BASE_PROJECT) -> list[dict]:
+    """Return mutation events for a project. ``since`` is an ISO timestamp / date prefix."""
     _ensure_loaded()
-    out = _state.get("mutation_log", [])
+    out = _proj(project).get("mutation_log", [])
     if since:
         out = [e for e in out if e.get("at", "") >= since]
     if kinds:

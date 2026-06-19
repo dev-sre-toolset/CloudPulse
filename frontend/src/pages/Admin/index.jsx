@@ -1,7 +1,7 @@
 import { useState } from 'react'
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
-import { Users, UserPlus, Shield, Building2, Settings2, Activity, Check, X, Loader2, Clock, Save } from 'lucide-react'
-import { usersApi, authApi } from '../../services/api'
+import { Users, UserPlus, Shield, Building2, Settings2, Activity, Check, X, Loader2, Clock, Save, Cloud, Trash2, Plus } from 'lucide-react'
+import { usersApi, authApi, accountsApi } from '../../services/api'
 import useStore from '../../store'
 
 const ROLE_COLORS = {
@@ -159,6 +159,164 @@ function PendingCard({ user }) {
           <X className="w-3 h-3" /> Reject
         </button>
       </div>
+    </div>
+  )
+}
+
+// ── Add cloud account modal ─────────────────────────────────────────────────
+function AddAccountModal({ onClose, onAdded }) {
+  const [form, setForm] = useState({ display_name: '', gcp_project_id: '', service_account_json: '' })
+  const [loading, setLoading] = useState(false)
+  const [error, setError] = useState(null)
+
+  const handleSubmit = async (e) => {
+    e.preventDefault()
+    setLoading(true); setError(null)
+    let sa = {}
+    if (form.service_account_json.trim()) {
+      try {
+        sa = JSON.parse(form.service_account_json)
+      } catch {
+        setError('Service-account JSON is not valid JSON'); setLoading(false); return
+      }
+    }
+    try {
+      await accountsApi.create({
+        display_name: form.display_name.trim() || undefined,
+        gcp_project_id: form.gcp_project_id.trim() || undefined,
+        service_account_json: sa,
+      })
+      onAdded?.(); onClose()
+    } catch (err) {
+      setError(err.response?.data?.error || 'Failed to add account')
+    } finally { setLoading(false) }
+  }
+
+  return (
+    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60">
+      <div className="bg-surface-card border border-surface-border rounded-2xl p-6 w-full max-w-lg mx-4">
+        <div className="flex items-center justify-between mb-5">
+          <h2 className="text-sm font-semibold text-white">Attach GCP Account</h2>
+          <button onClick={onClose} className="text-gray-500 hover:text-white"><X className="w-4 h-4" /></button>
+        </div>
+        <form onSubmit={handleSubmit} className="space-y-4">
+          <div className="grid grid-cols-2 gap-3">
+            <div>
+              <label className="block text-xs text-gray-400 mb-1.5">Display name</label>
+              <input value={form.display_name} onChange={(e) => setForm((p) => ({ ...p, display_name: e.target.value }))}
+                placeholder="ScaleTech Prod"
+                className="w-full bg-surface border border-surface-border rounded-lg px-3 py-2.5 text-sm text-white placeholder-gray-600 focus:outline-none focus:border-brand" />
+            </div>
+            <div>
+              <label className="block text-xs text-gray-400 mb-1.5">GCP Project ID</label>
+              <input value={form.gcp_project_id} onChange={(e) => setForm((p) => ({ ...p, gcp_project_id: e.target.value }))}
+                placeholder="scaletech-prod"
+                className="w-full bg-surface border border-surface-border rounded-lg px-3 py-2.5 text-sm text-white placeholder-gray-600 focus:outline-none focus:border-brand" />
+            </div>
+          </div>
+          <div>
+            <label className="block text-xs text-gray-400 mb-1.5">Service-account JSON</label>
+            <textarea value={form.service_account_json}
+              onChange={(e) => setForm((p) => ({ ...p, service_account_json: e.target.value }))}
+              rows={7} placeholder='{ "type": "service_account", "project_id": "...", "client_email": "...", "private_key": "..." }'
+              className="w-full font-mono bg-surface border border-surface-border rounded-lg px-3 py-2.5 text-xs text-white placeholder-gray-600 focus:outline-none focus:border-brand resize-y" />
+            <p className="text-[11px] text-gray-600 mt-1">Project ID / name default from the JSON when left blank. Stored as a config parameter; never displayed back.</p>
+          </div>
+          {error && <p className="text-xs text-red-400">{error}</p>}
+          <div className="flex gap-3 pt-1">
+            <button type="button" onClick={onClose} className="flex-1 border border-surface-border text-gray-400 hover:text-white text-sm py-2.5 rounded-xl transition-colors">Cancel</button>
+            <button type="submit" disabled={loading}
+              className="flex-1 bg-brand hover:bg-brand-dark disabled:opacity-40 text-white text-sm font-medium py-2.5 rounded-xl transition-colors flex items-center justify-center gap-2">
+              {loading ? <Loader2 className="w-4 h-4 animate-spin" /> : <Plus className="w-4 h-4" />}
+              {loading ? 'Attaching…' : 'Attach Account'}
+            </button>
+          </div>
+        </form>
+      </div>
+    </div>
+  )
+}
+
+// ── Cloud accounts card ─────────────────────────────────────────────────────
+function CloudAccountsCard() {
+  const qc = useQueryClient()
+  const { setAccounts } = useStore()
+  const [showAdd, setShowAdd] = useState(false)
+
+  const { data, isLoading } = useQuery({
+    queryKey: ['accounts'],
+    queryFn:  () => accountsApi.list().then((r) => r.data),
+  })
+  const accounts = data?.accounts || []
+
+  const refresh = () => {
+    qc.invalidateQueries(['accounts'])
+    accountsApi.list().then((r) => setAccounts(r.data?.accounts || [])).catch(() => {})
+  }
+
+  const removeMut = useMutation({
+    mutationFn: (id) => accountsApi.remove(id, true),
+    onSuccess:  refresh,
+  })
+
+  return (
+    <div className="bg-surface-card border border-surface-border rounded-xl p-5">
+      {showAdd && <AddAccountModal onClose={() => setShowAdd(false)} onAdded={refresh} />}
+      <div className="flex items-center justify-between mb-4">
+        <h2 className="text-sm font-semibold text-white flex items-center gap-2">
+          <Cloud className="w-4 h-4 text-brand-light" /> Cloud Accounts
+        </h2>
+        <button onClick={() => setShowAdd(true)}
+          className="flex items-center gap-2 bg-brand hover:bg-brand-dark text-white text-xs font-medium px-3 py-2 rounded-lg transition-colors">
+          <Plus className="w-3.5 h-3.5" /> Attach Account
+        </button>
+      </div>
+
+      {isLoading ? <p className="text-gray-500 text-sm text-center py-6">Loading…</p>
+      : accounts.length === 0 ? (
+        <p className="text-xs text-gray-600 text-center py-6">No GCP accounts attached yet. Attach one to start ingesting.</p>
+      ) : (
+        <div className="overflow-x-auto">
+          <table className="w-full text-xs">
+            <thead>
+              <tr className="text-gray-500 border-b border-surface-border">
+                {['Account', 'Project ID', 'Credentials', 'Resources', 'Status', ''].map((h) => (
+                  <th key={h} className="text-left pb-2 font-medium pr-4">{h}</th>
+                ))}
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-surface-border">
+              {accounts.map((a) => (
+                <tr key={a.account_id} className="hover:bg-surface-hover transition-colors">
+                  <td className="py-3 pr-4 text-white font-medium">{a.display_name}</td>
+                  <td className="py-3 pr-4 text-gray-400 font-mono">{a.gcp_project_id}</td>
+                  <td className="py-3 pr-4">
+                    {a.has_credentials
+                      ? <span className="text-green-400">{a.client_email ? a.client_email : 'Provided'}</span>
+                      : <span className="text-amber-400">None (mock)</span>}
+                  </td>
+                  <td className="py-3 pr-4 text-gray-400">{a.resource_count ?? 0}</td>
+                  <td className="py-3 pr-4">
+                    <span className={`px-2 py-0.5 rounded-full text-xs ${
+                      a.status === 'active' ? 'bg-green-900/30 text-green-400'
+                      : a.status === 'ingesting' ? 'bg-blue-900/30 text-blue-400'
+                      : a.status === 'error' ? 'bg-red-900/30 text-red-400'
+                      : 'bg-surface-border text-gray-400'}`}>{a.status}</span>
+                  </td>
+                  <td className="py-3">
+                    <button onClick={() => {
+                        if (confirm(`Detach ${a.display_name} and delete its ingested data?`)) removeMut.mutate(a.account_id)
+                      }}
+                      className="text-gray-500 hover:text-red-400 transition-colors" title="Detach account">
+                      <Trash2 className="w-3.5 h-3.5" />
+                    </button>
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      )}
     </div>
   )
 }
@@ -361,6 +519,9 @@ export default function AdminPage() {
           </div>
         )}
       </div>
+
+      {/* Cloud accounts */}
+      <CloudAccountsCard />
 
       {/* Org settings */}
       <div className="bg-surface-card border border-surface-border rounded-xl p-5">

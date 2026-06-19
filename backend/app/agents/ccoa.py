@@ -24,10 +24,21 @@ log = logging.getLogger(__name__)
 
 
 class CCOAAgent:
-    def __init__(self, client_id: str):
+    def __init__(self, client_id: str, account_id: str | None = None):
         self.client_id = client_id
+        # When set, read methods (forecast / savings rollups) scope to a single
+        # CloudAccount; when None they aggregate across all of the org's accounts.
+        # The write path (run → checks) is always org-wide — each rec is stamped
+        # with its source resource's account_id by add_rec().
+        self.account_id = account_id
         # Expose db so check modules can `agent.db.session.add(...)` without extra imports
         self.db = db
+
+    def _scope_account(self, query, model):
+        """Apply the per-account filter to a query when an account is selected."""
+        if self.account_id:
+            return query.filter(model.account_id == self.account_id)
+        return query
 
     # ── Orchestration ──────────────────────────────────────────────────────────
     def run(self):
@@ -69,6 +80,9 @@ class CCOAAgent:
                 func.sum(BillingData.total_cost).label("total"),
             )
             .filter(BillingData.client_id == self.client_id)
+        )
+        rows = (
+            self._scope_account(rows, BillingData)
             .group_by(text("month"))
             .order_by(text("month"))
             .all()
@@ -142,8 +156,11 @@ class CCOAAgent:
 
         total_projected_savings = sum(
             float(r.potential_savings or 0)
-            for r in Recommendation.query.filter_by(
-                client_id=self.client_id, agent_source="CCOA", status="new"
+            for r in self._scope_account(
+                Recommendation.query.filter_by(
+                    client_id=self.client_id, agent_source="CCOA", status="new"
+                ),
+                Recommendation,
             ).all()
         )
 
@@ -168,7 +185,7 @@ class CCOAAgent:
     # ── Savings rollups for dashboards ─────────────────────────────────────────
     def savings_by_category(self):
         """Aggregate open CCOA + SCA recommendations by category."""
-        rows = (
+        q = (
             db.session.query(
                 Recommendation.category,
                 func.count(Recommendation.rec_id).label("count"),
@@ -178,9 +195,8 @@ class CCOAAgent:
                 Recommendation.client_id == self.client_id,
                 Recommendation.status == "new",
             )
-            .group_by(Recommendation.category)
-            .all()
         )
+        rows = self._scope_account(q, Recommendation).group_by(Recommendation.category).all()
         return [
             {"category": r.category, "count": int(r.count), "annual_savings": float(r.savings)}
             for r in rows
@@ -196,6 +212,7 @@ class CCOAAgent:
             Recommendation.client_id == self.client_id,
             Recommendation.status == "new",
         )
+        q = self._scope_account(q, Recommendation)
         if category:
             q = q.filter(Recommendation.category == category)
         rows = q.group_by(Recommendation.category, Recommendation.subcategory).all()

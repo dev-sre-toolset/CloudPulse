@@ -2,7 +2,7 @@
 import random
 from flask import Blueprint, jsonify
 
-from .common import GAME_TITLES, REGIONS, ZONES, game_slug, utc_iso_now
+from .common import GAME_TITLES, REGIONS, ZONES, game_slug, utc_iso_now, collection_for
 
 bp = Blueprint("cloudsql", __name__)
 
@@ -18,9 +18,9 @@ SQL_TIERS = {
 }
 
 
-def build_sql_instances():
+def build_sql_instances(seed: int = 2001):
     """~30 Cloud SQL instances across games and environments."""
-    rng = random.Random(2001)
+    rng = random.Random(seed)
     instances = []
     idx = 1
 
@@ -114,17 +114,18 @@ _SQL = build_sql_instances()
 
 @bp.get("/sql/v1/projects/<project>/instances")
 def list_sql_instances(project):
-    return jsonify({"kind": "sql#instancesList", "items": _SQL, "totalSize": len(_SQL)})
+    items = collection_for(project, "sql_instances", 2001, build_sql_instances)
+    return jsonify({"kind": "sql#instancesList", "items": items, "totalSize": len(items)})
 
 
 @bp.get("/sql/v1/projects/<project>/instances/<name>")
 def get_sql_instance(project, name):
-    for i in _SQL:
+    for i in collection_for(project, "sql_instances", 2001, build_sql_instances):
         if i["name"] == name:
             return jsonify(i)
     return jsonify({"error": "Not found"}), 404
 
 
 def get_all_sql_instances():
-    """Exposed for the server to count / link to billing."""
+    """Exposed for the server to count / link to billing (base project)."""
     return _SQL

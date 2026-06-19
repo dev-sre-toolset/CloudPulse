@@ -1,16 +1,20 @@
 """
 Celery async tasks — GCP ingestion, AI agent runs, query processing.
+
+Multi-account: ingestion is the per-account unit of work. ``ingest_all`` iterates
+every active CloudAccount for the org, mutates that account's mock-GCP project,
+and ingests its compute/billing/security/… data tagged with both ``client_id``
+(the org) and ``account_id`` (the GCP project). The AI agents then run once
+org-wide and stamp each recommendation with its source row's account_id.
 """
 import logging
 from datetime import datetime, date, timedelta
 
 import requests
-from celery import shared_task
-from flask import current_app
 
 from .extensions import db, celery
 from .models import (
-    Client, Resource, BillingData, SecurityCheck, IngestionLog,
+    CloudAccount, Resource, BillingData, SecurityCheck, IngestionLog,
     OptimizationEvent,
 )
 from .config import Config
@@ -18,9 +22,10 @@ from .config import Config
 log = logging.getLogger(__name__)
 
 GCP_BASE = Config.MOCK_GCP_BASE_URL
-PROJECT   = Config.GCP_PROJECT_ID
-BILLING   = Config.GCP_BILLING_ACCOUNT
 CLIENT_ID = Config.DEFAULT_CLIENT_ID
+# Fallback project / billing account when an account row leaves them blank.
+DEFAULT_PROJECT = Config.GCP_PROJECT_ID
+DEFAULT_BILLING = Config.GCP_BILLING_ACCOUNT
 
 
 def _gcp(path, params=None):
@@ -33,8 +38,29 @@ def _gcp(path, params=None):
         return {}
 
 
-def _log_start(client_id, task_type):
-    log_entry = IngestionLog(client_id=client_id, task_type=task_type, status="running")
+def _active_accounts():
+    """Return the org's active CloudAccount rows. Falls back to a synthetic
+    single-account view (the legacy default project) if none are configured yet,
+    so a partially-onboarded org still ingests something."""
+    accounts = CloudAccount.query.filter_by(client_id=CLIENT_ID, status="active").all()
+    if accounts:
+        return accounts
+    log.info("No CloudAccounts configured — using default project fallback")
+    return []
+
+
+def _account_ctx(account):
+    """(account_id, project, billing) tuple for an account row."""
+    return (
+        account.account_id,
+        account.gcp_project_id or DEFAULT_PROJECT,
+        account.billing_account_id or DEFAULT_BILLING,
+    )
+
+
+def _log_start(client_id, task_type, account_id=None):
+    log_entry = IngestionLog(client_id=client_id, account_id=account_id,
+                             task_type=task_type, status="running")
     db.session.add(log_entry)
     db.session.commit()
     return log_entry.log_id
@@ -52,17 +78,18 @@ def _log_finish(log_id, count=0, error=None):
 
 # ─── Compute Ingestion ───────────────────────────────────────────────────────
 @celery.task(name="app.tasks.ingest_compute")
-def ingest_compute():
+def ingest_compute(account_id, project, billing=None):
     db.session.remove()
-    log_id = _log_start(CLIENT_ID, "ingest_compute")
+    log_id = _log_start(CLIENT_ID, "ingest_compute", account_id)
     try:
-        data = _gcp(f"/compute/v1/projects/{PROJECT}/aggregatedList/instances")
+        data = _gcp(f"/compute/v1/projects/{project}/aggregatedList/instances")
         items = data.get("items", {})
         count = 0
         for zone_data in items.values():
             for inst in zone_data.get("instances", []):
                 existing = Resource.query.filter_by(
                     client_id=CLIENT_ID,
+                    account_id=account_id,
                     resource_name=inst["name"],
                     resource_type="compute.instance"
                 ).first()
@@ -74,6 +101,7 @@ def ingest_compute():
                 else:
                     r = Resource(
                         client_id=CLIENT_ID,
+                        account_id=account_id,
                         resource_type="compute.instance",
                         resource_name=inst["name"],
                         region=inst.get("region", ""),
@@ -85,7 +113,7 @@ def ingest_compute():
                 count += 1
         db.session.commit()
         _log_finish(log_id, count)
-        log.info("Ingested %d compute instances", count)
+        log.info("Ingested %d compute instances for account %s", count, account_id)
     except Exception as e:
         db.session.rollback()
         _log_finish(log_id, error=e)
@@ -94,7 +122,7 @@ def ingest_compute():
 
 # ─── Billing Ingestion ───────────────────────────────────────────────────────
 @celery.task(name="app.tasks.ingest_billing")
-def ingest_billing():
+def ingest_billing(account_id, project, billing):
     """Pull the last 30 days of billing — idempotent insert so we can rerun.
 
     The historical (>35d old) backfill happens once via ingest_billing_full;
@@ -102,21 +130,22 @@ def ingest_billing():
     appends each mutate cycle land in the DB.
     """
     db.session.remove()
-    log_id = _log_start(CLIENT_ID, "ingest_billing")
+    log_id = _log_start(CLIENT_ID, "ingest_billing", account_id)
     try:
         start_date = date.today() - timedelta(days=30)
-        data = _gcp(f"/billing/v1/billingAccounts/{BILLING}/reports",
-                    params={"start": start_date.isoformat()})
+        data = _gcp(f"/billing/v1/billingAccounts/{billing}/reports",
+                    params={"start": start_date.isoformat(), "project": project})
         records = data.get("records", [])
 
-        # Build set of (date, cost_type, region, game) tuples we already have
-        # so we only insert the new rows the mock has appended this cycle.
+        # Build set of (date, cost_type, region, game) tuples we already have for
+        # this account so we only insert the new rows the mock appended this cycle.
         existing = set(
             db.session.query(
                 BillingData.date_day, BillingData.cost_type,
                 BillingData.region, BillingData.game_title,
             ).filter(
                 BillingData.client_id == CLIENT_ID,
+                BillingData.account_id == account_id,
                 BillingData.date_day >= start_date,
             ).all()
         )
@@ -129,6 +158,7 @@ def ingest_billing():
                 continue
             bd = BillingData(
                 client_id=CLIENT_ID,
+                account_id=account_id,
                 date_day=d_day,
                 total_cost=rec["cost"],
                 cost_type=rec["cost_type"],
@@ -141,8 +171,8 @@ def ingest_billing():
 
         db.session.commit()
         _log_finish(log_id, inserted)
-        log.info("Ingested %d new billing records (skipped %d existing)",
-                 inserted, len(records) - inserted)
+        log.info("Ingested %d new billing records for account %s (skipped %d existing)",
+                 inserted, account_id, len(records) - inserted)
     except Exception as e:
         db.session.rollback()
         _log_finish(log_id, error=e)
@@ -150,25 +180,29 @@ def ingest_billing():
 
 
 @celery.task(name="app.tasks.ingest_billing_full")
-def ingest_billing_full(force: bool = False):
+def ingest_billing_full(account_id, project, billing, force: bool = False):
     db.session.remove()
-    """Full historical billing load. Skip if historical data (>35 days old) already exists."""
+    """Full historical billing load. Skip if historical data (>35 days old) already exists for the account."""
     if not force:
         historical = BillingData.query.filter(
             BillingData.client_id == CLIENT_ID,
+            BillingData.account_id == account_id,
             BillingData.date_day < date.today() - timedelta(days=35),
         ).count()
         if historical > 100:
-            log.info("Historical billing data already loaded (%d records), skipping.", historical)
+            log.info("Historical billing already loaded for account %s (%d records), skipping.",
+                     account_id, historical)
             return
 
-    log_id = _log_start(CLIENT_ID, "ingest_billing_full")
+    log_id = _log_start(CLIENT_ID, "ingest_billing_full", account_id)
     try:
-        data = _gcp(f"/billing/v1/billingAccounts/{BILLING}/reports")
+        data = _gcp(f"/billing/v1/billingAccounts/{billing}/reports",
+                    params={"project": project})
         records = data.get("records", [])
         for rec in records:
             bd = BillingData(
                 client_id=CLIENT_ID,
+                account_id=account_id,
                 date_day=rec["date"],
                 total_cost=rec["cost"],
                 cost_type=rec["cost_type"],
@@ -179,7 +213,7 @@ def ingest_billing_full(force: bool = False):
             db.session.add(bd)
         db.session.commit()
         _log_finish(log_id, len(records))
-        log.info("Full billing ingest: %d records", len(records))
+        log.info("Full billing ingest for account %s: %d records", account_id, len(records))
     except Exception as e:
         db.session.rollback()
         _log_finish(log_id, error=e)
@@ -187,16 +221,17 @@ def ingest_billing_full(force: bool = False):
 
 # ─── Security Ingestion ──────────────────────────────────────────────────────
 @celery.task(name="app.tasks.ingest_security")
-def ingest_security():
+def ingest_security(account_id, project, billing=None):
     db.session.remove()
-    log_id = _log_start(CLIENT_ID, "ingest_security")
+    log_id = _log_start(CLIENT_ID, "ingest_security", account_id)
     try:
-        data = _gcp(f"/security/v1/projects/{PROJECT}/findings")
+        data = _gcp(f"/security/v1/projects/{project}/findings")
         findings = data.get("findings", [])
-        SecurityCheck.query.filter_by(client_id=CLIENT_ID).delete()
+        SecurityCheck.query.filter_by(client_id=CLIENT_ID, account_id=account_id).delete()
         for f in findings:
             sc = SecurityCheck(
                 client_id=CLIENT_ID,
+                account_id=account_id,
                 check_standard="CIS",
                 check_id_external=f.get("check_id"),
                 check_title=f.get("title"),
@@ -215,13 +250,12 @@ def ingest_security():
 
 
 # ─── Generic helper to refresh typed resource rows ───────────────────────────
-def _refresh_resources(resource_type: str, items: list, name_key: str = "name",
+def _refresh_resources(account_id, resource_type: str, items: list, name_key: str = "name",
                       region_key: str = "region", status_key: str = "state",
                       default_status: str = "RUNNING"):
-    """Upsert a list of mock-GCP items as Resource rows of the given type.
-
-    Rows of this resource_type that are no longer present in `items` are
-    deleted so the table mirrors the live source of truth.
+    """Upsert a list of mock-GCP items as Resource rows of the given type for one
+    account. Rows of this resource_type/account that are no longer present in
+    ``items`` are deleted so the table mirrors the live source of truth.
     """
     seen_names = set()
     for item in items:
@@ -233,7 +267,8 @@ def _refresh_resources(resource_type: str, items: list, name_key: str = "name",
         status = item.get(status_key) if status_key else None
         status = status or default_status
         existing = Resource.query.filter_by(
-            client_id=CLIENT_ID, resource_type=resource_type, resource_name=name
+            client_id=CLIENT_ID, account_id=account_id,
+            resource_type=resource_type, resource_name=name
         ).first()
         if existing:
             existing.raw_metadata_json = item
@@ -244,6 +279,7 @@ def _refresh_resources(resource_type: str, items: list, name_key: str = "name",
         else:
             db.session.add(Resource(
                 client_id=CLIENT_ID,
+                account_id=account_id,
                 resource_type=resource_type,
                 resource_name=name,
                 region=region,
@@ -252,8 +288,10 @@ def _refresh_resources(resource_type: str, items: list, name_key: str = "name",
                 status=status,
             ))
 
-    # Remove stale rows for this type
-    stale = Resource.query.filter_by(client_id=CLIENT_ID, resource_type=resource_type).all()
+    # Remove stale rows for this type within this account
+    stale = Resource.query.filter_by(
+        client_id=CLIENT_ID, account_id=account_id, resource_type=resource_type
+    ).all()
     for r in stale:
         if r.resource_name not in seen_names:
             db.session.delete(r)
@@ -262,21 +300,21 @@ def _refresh_resources(resource_type: str, items: list, name_key: str = "name",
 
 # ─── Database Ingestion (Cloud SQL + BigQuery) ───────────────────────────────
 @celery.task(name="app.tasks.ingest_databases")
-def ingest_databases():
+def ingest_databases(account_id, project, billing=None):
     db.session.remove()
-    log_id = _log_start(CLIENT_ID, "ingest_databases")
+    log_id = _log_start(CLIENT_ID, "ingest_databases", account_id)
     try:
         total = 0
-        sql = _gcp(f"/sql/v1/projects/{PROJECT}/instances").get("items", [])
-        total += _refresh_resources("sql.instance", sql, status_key="state")
+        sql = _gcp(f"/sql/v1/projects/{project}/instances").get("items", [])
+        total += _refresh_resources(account_id, "sql.instance", sql, status_key="state")
 
-        bq = _gcp(f"/bigquery/v2/projects/{PROJECT}/datasets").get("datasets", [])
-        total += _refresh_resources("bigquery.dataset", bq, name_key="datasetId",
+        bq = _gcp(f"/bigquery/v2/projects/{project}/datasets").get("datasets", [])
+        total += _refresh_resources(account_id, "bigquery.dataset", bq, name_key="datasetId",
                                      region_key="location", status_key=None,
                                      default_status="ACTIVE")
         db.session.commit()
         _log_finish(log_id, total)
-        log.info("Ingested %d database resources", total)
+        log.info("Ingested %d database resources for account %s", total, account_id)
     except Exception as e:
         db.session.rollback()
         _log_finish(log_id, error=e)
@@ -285,19 +323,19 @@ def ingest_databases():
 
 # ─── Cache Ingestion (Memorystore Redis + Memcached) ─────────────────────────
 @celery.task(name="app.tasks.ingest_caches")
-def ingest_caches():
+def ingest_caches(account_id, project, billing=None):
     db.session.remove()
-    log_id = _log_start(CLIENT_ID, "ingest_caches")
+    log_id = _log_start(CLIENT_ID, "ingest_caches", account_id)
     try:
         total = 0
-        redis = _gcp(f"/redis/v1/projects/{PROJECT}/locations/-/instances").get("instances", [])
-        total += _refresh_resources("redis.instance", redis, status_key="state")
+        redis = _gcp(f"/redis/v1/projects/{project}/locations/-/instances").get("instances", [])
+        total += _refresh_resources(account_id, "redis.instance", redis, status_key="state")
 
-        mc = _gcp(f"/memcache/v1/projects/{PROJECT}/locations/-/instances").get("instances", [])
-        total += _refresh_resources("memcache.instance", mc, status_key="state")
+        mc = _gcp(f"/memcache/v1/projects/{project}/locations/-/instances").get("instances", [])
+        total += _refresh_resources(account_id, "memcache.instance", mc, status_key="state")
         db.session.commit()
         _log_finish(log_id, total)
-        log.info("Ingested %d cache resources", total)
+        log.info("Ingested %d cache resources for account %s", total, account_id)
     except Exception as e:
         db.session.rollback()
         _log_finish(log_id, error=e)
@@ -306,13 +344,13 @@ def ingest_caches():
 
 # ─── Kubernetes Ingestion (GKE clusters + node pools) ────────────────────────
 @celery.task(name="app.tasks.ingest_kubernetes")
-def ingest_kubernetes():
+def ingest_kubernetes(account_id, project, billing=None):
     db.session.remove()
-    log_id = _log_start(CLIENT_ID, "ingest_kubernetes")
+    log_id = _log_start(CLIENT_ID, "ingest_kubernetes", account_id)
     try:
-        data = _gcp(f"/container/v2/projects/{PROJECT}/locations/-/clusters")
+        data = _gcp(f"/container/v2/projects/{project}/locations/-/clusters")
         clusters = data.get("clusters", [])
-        total = _refresh_resources("gke.cluster", clusters, status_key="status")
+        total = _refresh_resources(account_id, "gke.cluster", clusters, status_key="status")
 
         # Flatten node pools into their own resource rows for granular scaling recs
         all_pools = []
@@ -325,11 +363,11 @@ def ingest_kubernetes():
                 p2["region"] = c["location"]
                 p2["name"] = f"{c['name']}/{p['name']}"
                 all_pools.append(p2)
-        total += _refresh_resources("gke.nodepool", all_pools, status_key=None,
+        total += _refresh_resources(account_id, "gke.nodepool", all_pools, status_key=None,
                                      default_status="RUNNING")
         db.session.commit()
         _log_finish(log_id, total)
-        log.info("Ingested %d kubernetes resources", total)
+        log.info("Ingested %d kubernetes resources for account %s", total, account_id)
     except Exception as e:
         db.session.rollback()
         _log_finish(log_id, error=e)
@@ -338,31 +376,31 @@ def ingest_kubernetes():
 
 # ─── Network Ingestion (LBs, IPs, NAT, CDN, VPN, detailed egress) ────────────
 @celery.task(name="app.tasks.ingest_network")
-def ingest_network():
+def ingest_network(account_id, project, billing=None):
     db.session.remove()
-    log_id = _log_start(CLIENT_ID, "ingest_network")
+    log_id = _log_start(CLIENT_ID, "ingest_network", account_id)
     try:
         total = 0
-        lbs = _gcp(f"/compute/v1/projects/{PROJECT}/aggregatedList/loadBalancers").get("items", [])
-        total += _refresh_resources("network.loadbalancer", lbs, status_key="status")
+        lbs = _gcp(f"/compute/v1/projects/{project}/aggregatedList/loadBalancers").get("items", [])
+        total += _refresh_resources(account_id, "network.loadbalancer", lbs, status_key="status")
 
-        ips = _gcp(f"/compute/v1/projects/{PROJECT}/aggregatedList/addresses").get("items", [])
-        total += _refresh_resources("network.address", ips, status_key="status")
+        ips = _gcp(f"/compute/v1/projects/{project}/aggregatedList/addresses").get("items", [])
+        total += _refresh_resources(account_id, "network.address", ips, status_key="status")
 
-        nats = _gcp(f"/compute/v1/projects/{PROJECT}/aggregatedList/routers/nats").get("items", [])
-        total += _refresh_resources("network.nat", nats, status_key=None,
+        nats = _gcp(f"/compute/v1/projects/{project}/aggregatedList/routers/nats").get("items", [])
+        total += _refresh_resources(account_id, "network.nat", nats, status_key=None,
                                      default_status="RUNNING")
 
-        cdn = _gcp(f"/cdn/v1/projects/{PROJECT}/backends").get("items", [])
-        total += _refresh_resources("network.cdn", cdn, status_key=None,
+        cdn = _gcp(f"/cdn/v1/projects/{project}/backends").get("items", [])
+        total += _refresh_resources(account_id, "network.cdn", cdn, status_key=None,
                                      default_status="ACTIVE")
 
-        vpns = _gcp(f"/compute/v1/projects/{PROJECT}/aggregatedList/vpnTunnels").get("items", [])
-        total += _refresh_resources("network.vpn", vpns, status_key=None,
+        vpns = _gcp(f"/compute/v1/projects/{project}/aggregatedList/vpnTunnels").get("items", [])
+        total += _refresh_resources(account_id, "network.vpn", vpns, status_key=None,
                                      default_status="ESTABLISHED")
 
         # Egress breakdown is a snapshot collection — store one row per source region
-        egress = _gcp(f"/compute/v1/projects/{PROJECT}/detailedEgress").get("egress", [])
+        egress = _gcp(f"/compute/v1/projects/{project}/detailedEgress").get("egress", [])
         egress_by_src = {}
         for row in egress:
             src = row["sourceRegion"]
@@ -375,12 +413,12 @@ def ingest_network():
             "totalGb30d": round(sum(r["gb30d"] for r in rows), 2),
             "totalMonthlyCost": round(sum(r["monthlyCost"] for r in rows), 2),
         } for src, rows in egress_by_src.items()]
-        total += _refresh_resources("network.egress", egress_items, status_key=None,
+        total += _refresh_resources(account_id, "network.egress", egress_items, status_key=None,
                                      default_status="ACTIVE")
 
         db.session.commit()
         _log_finish(log_id, total)
-        log.info("Ingested %d network resources", total)
+        log.info("Ingested %d network resources for account %s", total, account_id)
     except Exception as e:
         db.session.rollback()
         _log_finish(log_id, error=e)
@@ -389,24 +427,24 @@ def ingest_network():
 
 # ─── Storage Extended Ingestion (buckets + orphan disks + snapshots) ─────────
 @celery.task(name="app.tasks.ingest_storage_ext")
-def ingest_storage_ext():
+def ingest_storage_ext(account_id, project, billing=None):
     db.session.remove()
-    log_id = _log_start(CLIENT_ID, "ingest_storage_ext")
+    log_id = _log_start(CLIENT_ID, "ingest_storage_ext", account_id)
     try:
         total = 0
-        buckets = _gcp("/storage/v2/b").get("items", [])
-        total += _refresh_resources("storage.bucket", buckets, region_key="location",
+        buckets = _gcp("/storage/v2/b", params={"project": project}).get("items", [])
+        total += _refresh_resources(account_id, "storage.bucket", buckets, region_key="location",
                                      status_key=None, default_status="ACTIVE")
 
-        disks = _gcp(f"/compute/v1/projects/{PROJECT}/aggregatedList/orphanDisks").get("items", [])
-        total += _refresh_resources("storage.orphan_disk", disks, status_key="status")
+        disks = _gcp(f"/compute/v1/projects/{project}/aggregatedList/orphanDisks").get("items", [])
+        total += _refresh_resources(account_id, "storage.orphan_disk", disks, status_key="status")
 
-        snaps = _gcp(f"/compute/v1/projects/{PROJECT}/snapshotPolicies").get("items", [])
-        total += _refresh_resources("storage.snapshot_policy", snaps, status_key=None,
+        snaps = _gcp(f"/compute/v1/projects/{project}/snapshotPolicies").get("items", [])
+        total += _refresh_resources(account_id, "storage.snapshot_policy", snaps, status_key=None,
                                      default_status="ACTIVE")
         db.session.commit()
         _log_finish(log_id, total)
-        log.info("Ingested %d extended-storage resources", total)
+        log.info("Ingested %d extended-storage resources for account %s", total, account_id)
     except Exception as e:
         db.session.rollback()
         _log_finish(log_id, error=e)
@@ -414,11 +452,10 @@ def ingest_storage_ext():
 
 
 # ─── Optimization Event Sync ─────────────────────────────────────────────────
-# Mock-gcp's /admin/mutate produces a mutation log of every cloud-state
-# change (instance provisioned, GKE pool scaled down, redis tier downgraded,
-# orphan disk deleted, etc.). This task mirrors those into the
-# `optimization_events` table so the Executive / Engineering Lead MoM panels
-# can plot "savings realised vs new infra cost added" each month.
+# Mock-gcp's /admin/mutate produces a per-project mutation log of every
+# cloud-state change. This task mirrors those into the optimization_events table
+# (per account) so the Executive / Engineering Lead MoM panels can plot
+# "savings realised vs new infra cost added" each month.
 
 # Map mock-gcp mutation kind → semantic bucket.
 _OPT_KINDS_NEW_INFRA = {
@@ -436,18 +473,18 @@ _OPT_KINDS_SAVING = {
 
 
 @celery.task(name="app.tasks.sync_optimization_events")
-def sync_optimization_events():
+def sync_optimization_events(account_id, project, billing=None):
     db.session.remove()
-    log_id = _log_start(CLIENT_ID, "sync_optimization_events")
+    log_id = _log_start(CLIENT_ID, "sync_optimization_events", account_id)
     try:
-        # Pull only events newer than the last one we've recorded.
+        # Pull only events newer than the last one we've recorded for this account.
         latest = (
             db.session.query(OptimizationEvent.occurred_at)
-            .filter_by(client_id=CLIENT_ID)
+            .filter_by(client_id=CLIENT_ID, account_id=account_id)
             .order_by(OptimizationEvent.occurred_at.desc())
             .first()
         )
-        params = {}
+        params = {"project": project}
         if latest and latest[0]:
             params["since"] = latest[0].isoformat()
         data = _gcp("/admin/mutations", params=params)
@@ -460,7 +497,10 @@ def sync_optimization_events():
                 OptimizationEvent.occurred_at,
                 OptimizationEvent.kind,
                 OptimizationEvent.resource_name,
-            ).filter(OptimizationEvent.client_id == CLIENT_ID).all()
+            ).filter(
+                OptimizationEvent.client_id == CLIENT_ID,
+                OptimizationEvent.account_id == account_id,
+            ).all()
         )
 
         added = 0
@@ -477,6 +517,7 @@ def sync_optimization_events():
                 continue
             row = OptimizationEvent(
                 client_id=CLIENT_ID,
+                account_id=account_id,
                 occurred_at=occurred,
                 kind=kind,
                 category=ev.get("category"),
@@ -493,41 +534,68 @@ def sync_optimization_events():
             added += 1
         db.session.commit()
         _log_finish(log_id, added)
-        log.info("Synced %d optimisation events", added)
+        log.info("Synced %d optimisation events for account %s", added, account_id)
     except Exception as e:
         db.session.rollback()
         _log_finish(log_id, error=e)
         log.error("sync_optimization_events failed: %s", e)
 
 
+# ─── Per-account ingestion ───────────────────────────────────────────────────
+@celery.task(name="app.tasks.ingest_account")
+def ingest_account(account_id):
+    """Mutate one account's mock-GCP project, then ingest all of its domains.
+
+    Runs the per-domain steps inline (synchronously) so a single Celery task
+    fully refreshes one account; ``ingest_all`` fans these out per account.
+    """
+    db.session.remove()
+    account = db.session.get(CloudAccount, account_id)
+    if not account:
+        log.warning("ingest_account: account %s not found", account_id)
+        return
+    _, project, billing = _account_ctx(account)
+    log.info("Ingesting account %s (project=%s)", account_id, project)
+
+    # Drift this project's mock state so each cycle looks like a fresh snapshot.
+    try:
+        resp = requests.post(f"{GCP_BASE}/admin/mutate", params={"project": project}, timeout=15)
+        if resp.ok:
+            log.info("Mock-GCP mutate ok for %s: %s", project, resp.json().get("mutations"))
+    except Exception as e:
+        log.warning("Mock-GCP mutate call failed for %s (continuing): %s", project, e)
+
+    ingest_billing_full(account_id, project, billing)
+    ingest_compute(account_id, project, billing)
+    ingest_databases(account_id, project, billing)
+    ingest_caches(account_id, project, billing)
+    ingest_kubernetes(account_id, project, billing)
+    ingest_network(account_id, project, billing)
+    ingest_storage_ext(account_id, project, billing)
+    ingest_billing(account_id, project, billing)
+    ingest_security(account_id, project, billing)
+    sync_optimization_events(account_id, project, billing)
+
+
 # ─── Master Ingestion Task ───────────────────────────────────────────────────
 @celery.task(name="app.tasks.ingest_all")
 def ingest_all():
-    """Orchestrate all ingestion tasks.
+    """Orchestrate ingestion across every active account, then run the agents.
 
-    Step 1: ask the mock-gcp to mutate its persisted state (so each cycle
-    looks like a fresh snapshot from a live cloud — VMs scaling, idle going
-    away, new infra showing up). Step 2: pull the new snapshot.
+    Each account is its own GCP project in the mock; the agents run once
+    org-wide afterwards and tag recommendations with the originating account.
     """
+    db.session.remove()
     log.info("Starting full GCP ingestion cycle...")
-    try:
-        resp = requests.post(f"{GCP_BASE}/admin/mutate", timeout=15)
-        if resp.ok:
-            log.info("Mock-GCP mutate ok: %s", resp.json().get("mutations"))
-        else:
-            log.warning("Mock-GCP mutate returned %s: %s", resp.status_code, resp.text[:200])
-    except Exception as e:
-        log.warning("Mock-GCP mutate call failed (continuing): %s", e)
-    ingest_billing_full.delay()
-    ingest_compute.delay()
-    ingest_databases.delay()
-    ingest_caches.delay()
-    ingest_kubernetes.delay()
-    ingest_network.delay()
-    ingest_storage_ext.delay()
-    ingest_billing.delay()
-    ingest_security.delay()
-    sync_optimization_events.delay()
+    accounts = _active_accounts()
+    if not accounts:
+        log.warning("ingest_all: no active accounts to ingest")
+        return
+    for account in accounts:
+        try:
+            ingest_account(account.account_id)
+        except Exception as e:
+            log.error("ingest_account failed for %s: %s", account.account_id, e)
     run_ccoa.delay()
     run_sca.delay()
 

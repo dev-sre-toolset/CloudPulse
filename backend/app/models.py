@@ -10,6 +10,7 @@ def _uuid():
 
 
 class Client(db.Model):
+    """The tenant / organization. Owns users and one or more CloudAccounts."""
     __tablename__ = "clients"
     client_id      = db.Column(UUID(as_uuid=False), primary_key=True, default=_uuid)
     client_name    = db.Column(db.String(255), nullable=False)
@@ -21,10 +22,35 @@ class Client(db.Model):
     updated_at     = db.Column(db.DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
 
 
+class CloudAccount(db.Model):
+    """A single GCP project attached to an organization.
+
+    Each account carries its own service-account JSON (pasted by an admin at
+    onboarding) and maps to one GCP project. All ingested data rows are stamped
+    with both ``client_id`` (the org) and ``account_id`` so dashboards can either
+    filter to a single account or aggregate across every account in the org.
+    """
+    __tablename__ = "cloud_accounts"
+    account_id           = db.Column(UUID(as_uuid=False), primary_key=True, default=_uuid)
+    client_id            = db.Column(UUID(as_uuid=False), db.ForeignKey("clients.client_id"), nullable=False)
+    display_name         = db.Column(db.String(255), nullable=False)        # "ScaleTech Prod"
+    gcp_project_id       = db.Column(db.String(255), nullable=False)        # "scaletech-prod"
+    billing_account_id   = db.Column(db.String(255))                        # optional override
+    service_account_json = db.Column(db.JSON, default=dict)                 # pasted creds (plaintext)
+    status               = db.Column(db.String(50), default="active")       # active | ingesting | error | disabled
+    created_at           = db.Column(db.DateTime, default=datetime.utcnow)
+    updated_at           = db.Column(db.DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
+
+    __table_args__ = (
+        db.UniqueConstraint("client_id", "gcp_project_id", name="uq_account_project"),
+    )
+
+
 class Resource(db.Model):
     __tablename__ = "resources"
     resource_id       = db.Column(UUID(as_uuid=False), primary_key=True, default=_uuid)
     client_id         = db.Column(UUID(as_uuid=False), db.ForeignKey("clients.client_id"), nullable=False)
+    account_id        = db.Column(UUID(as_uuid=False), db.ForeignKey("cloud_accounts.account_id"), nullable=True)
     resource_type     = db.Column(db.String(100), nullable=False)
     resource_name     = db.Column(db.String(255), nullable=False)
     region            = db.Column(db.String(100))
@@ -39,6 +65,7 @@ class BillingData(db.Model):
     __tablename__ = "billing_data"
     billing_id  = db.Column(UUID(as_uuid=False), primary_key=True, default=_uuid)
     client_id   = db.Column(UUID(as_uuid=False), db.ForeignKey("clients.client_id"), nullable=False)
+    account_id  = db.Column(UUID(as_uuid=False), db.ForeignKey("cloud_accounts.account_id"), nullable=True)
     date_day    = db.Column(db.Date, nullable=False)
     total_cost  = db.Column(db.Numeric(12, 4), default=0)
     cost_type   = db.Column(db.String(100), nullable=False)
@@ -53,6 +80,7 @@ class Recommendation(db.Model):
     __tablename__ = "recommendations"
     rec_id                  = db.Column(UUID(as_uuid=False), primary_key=True, default=_uuid)
     client_id               = db.Column(UUID(as_uuid=False), db.ForeignKey("clients.client_id"), nullable=False)
+    account_id              = db.Column(UUID(as_uuid=False), db.ForeignKey("cloud_accounts.account_id"), nullable=True)
     resource_id             = db.Column(UUID(as_uuid=False), db.ForeignKey("resources.resource_id"), nullable=True)
     agent_source            = db.Column(db.String(50), nullable=False)
     persona                 = db.Column(db.String(50), nullable=False)
@@ -72,6 +100,7 @@ class SecurityCheck(db.Model):
     __tablename__ = "security_checks"
     check_id           = db.Column(UUID(as_uuid=False), primary_key=True, default=_uuid)
     client_id          = db.Column(UUID(as_uuid=False), db.ForeignKey("clients.client_id"), nullable=False)
+    account_id         = db.Column(UUID(as_uuid=False), db.ForeignKey("cloud_accounts.account_id"), nullable=True)
     resource_id        = db.Column(UUID(as_uuid=False), db.ForeignKey("resources.resource_id"), nullable=True)
     check_standard     = db.Column(db.String(100), default="CIS")
     check_id_external  = db.Column(db.String(100))
@@ -102,6 +131,7 @@ class IngestionLog(db.Model):
     __tablename__ = "ingestion_log"
     log_id          = db.Column(UUID(as_uuid=False), primary_key=True, default=_uuid)
     client_id       = db.Column(UUID(as_uuid=False), db.ForeignKey("clients.client_id"), nullable=False)
+    account_id      = db.Column(UUID(as_uuid=False), db.ForeignKey("cloud_accounts.account_id"), nullable=True)
     task_type       = db.Column(db.String(100), nullable=False)
     status          = db.Column(db.String(20), default="running")
     records_fetched = db.Column(db.Integer, default=0)
@@ -178,6 +208,7 @@ class OptimizationEvent(db.Model):
     __tablename__ = "optimization_events"
     event_id        = db.Column(UUID(as_uuid=False), primary_key=True, default=_uuid)
     client_id       = db.Column(UUID(as_uuid=False), db.ForeignKey("clients.client_id"), nullable=False)
+    account_id      = db.Column(UUID(as_uuid=False), db.ForeignKey("cloud_accounts.account_id"), nullable=True)
     occurred_at     = db.Column(db.DateTime, nullable=False)
     kind            = db.Column(db.String(50), nullable=False)   # e.g. instance_provisioned, gke_pool_scaled_down
     category        = db.Column(db.String(50))                   # compute, cache, kubernetes, storage, ...

@@ -18,8 +18,17 @@ SEVERITY_WEIGHT = {"critical": 4, "high": 3, "medium": 2, "low": 1, "info": 0}
 
 
 class SCAAgent:
-    def __init__(self, client_id: str):
+    def __init__(self, client_id: str, account_id: str | None = None):
         self.client_id = client_id
+        # When set, compute_irs / compliance_trend scope to a single CloudAccount;
+        # when None they aggregate across all of the org's accounts. The write
+        # path stamps each rec with its source finding's account_id.
+        self.account_id = account_id
+
+    def _scope_account(self, query, model):
+        if self.account_id:
+            return query.filter(model.account_id == self.account_id)
+        return query
 
     def run(self):
         log.info("SCA: running for client %s", self.client_id)
@@ -54,12 +63,14 @@ class SCAAgent:
         )
         checks = db.session.execute(stmt).scalars().all()
 
-        grouped: dict[str, list] = {}
+        # Group by (account, check) so each recommendation belongs to exactly one
+        # account and can be filtered per-account on the dashboards.
+        grouped: dict[tuple, list] = {}
         for c in checks:
-            key = c.check_id_external or c.check_title or "unknown"
+            key = (c.account_id, c.check_id_external or c.check_title or "unknown")
             grouped.setdefault(key, []).append(c)
 
-        for check_key, items in grouped.items():
+        for (account_id, check_key), items in grouped.items():
             example = items[0]
             severity = example.severity or "medium"
             count = len(items)
@@ -67,6 +78,7 @@ class SCAAgent:
             persona = "techlead" if severity in ("critical", "high") else "devops"
             rec = Recommendation(
                 client_id=self.client_id,
+                account_id=account_id,
                 agent_source="SCA",
                 persona=persona,
                 severity=severity,
@@ -96,6 +108,7 @@ class SCAAgent:
             if meta.get("publicAccessEnabled"):
                 rec = Recommendation(
                     client_id=self.client_id,
+                    account_id=r.account_id,
                     resource_id=r.resource_id,
                     agent_source="SCA",
                     persona="techlead",
@@ -123,7 +136,9 @@ class SCAAgent:
         Compute Infrastructure Reliability Score (IRS): 0–100.
         Combines security posture (60%), misconfiguration count (25%), compliance trend (15%).
         """
-        checks = SecurityCheck.query.filter_by(client_id=self.client_id).all()
+        checks = self._scope_account(
+            SecurityCheck.query.filter_by(client_id=self.client_id), SecurityCheck
+        ).all()
         if not checks:
             return {"score": 0, "components": {}}
 
@@ -173,7 +188,7 @@ class SCAAgent:
     def compliance_trend(self, days: int = 90) -> list:
         """Simulate 90-day compliance trend (pass rate over time)."""
         import random
-        rng = random.Random(self.client_id)
+        rng = random.Random(f"{self.client_id}:{self.account_id or 'all'}")
         irs = self.compute_irs()
         base_rate = irs.get("pass_rate", 60)
 

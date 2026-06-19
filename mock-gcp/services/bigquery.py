@@ -2,14 +2,14 @@
 import random
 from flask import Blueprint, jsonify
 
-from .common import GAME_TITLES, game_slug, utc_iso_now
+from .common import GAME_TITLES, game_slug, utc_iso_now, collection_for
 
 bp = Blueprint("bigquery", __name__)
 
 
-def build_bq_datasets():
+def build_bq_datasets(seed: int = 4001):
     """~20 datasets across telemetry, analytics, archival."""
-    rng = random.Random(4001)
+    rng = random.Random(seed)
     datasets = []
 
     dataset_kinds = [
@@ -71,23 +71,25 @@ _DATASETS = build_bq_datasets()
 
 @bp.get("/bigquery/v2/projects/<project>/datasets")
 def list_datasets(project):
-    return jsonify({"kind": "bigquery#datasetList", "datasets": _DATASETS, "totalItems": len(_DATASETS)})
+    datasets = collection_for(project, "bq_datasets", 4001, build_bq_datasets)
+    return jsonify({"kind": "bigquery#datasetList", "datasets": datasets, "totalItems": len(datasets)})
 
 
 @bp.get("/bigquery/v2/projects/<project>/reservations")
 def list_reservations(project):
     """Return aggregate slot reservations inferred from datasets."""
-    total_slots = sum(d["slotCommitment"] for d in _DATASETS)
+    datasets = collection_for(project, "bq_datasets", 4001, build_bq_datasets)
+    total_slots = sum(d["slotCommitment"] for d in datasets)
     util_weighted = 0
     committed = 0
-    for d in _DATASETS:
+    for d in datasets:
         if d["slotCommitment"]:
             committed += d["slotCommitment"]
             util_weighted += d["slotCommitment"] * d["avgSlotUtilization"]
     avg_util = round(util_weighted / committed, 2) if committed else 0
     return jsonify({
         "reservations": [{
-            "name": "scaletech-default",
+            "name": f"{project}-default",
             "slotCapacity": total_slots,
             "avgUtilization": avg_util,
             "commitmentPlan": "ANNUAL" if total_slots else None,

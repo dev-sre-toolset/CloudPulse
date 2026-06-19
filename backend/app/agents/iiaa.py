@@ -343,8 +343,11 @@ def _get_gemini_client():
 
 
 class IIAAAgent:
-    def __init__(self, client_id: str):
+    def __init__(self, client_id: str, account_id: str | None = None):
         self.client_id = client_id
+        # Optional per-account scope for forecast / IRS sub-queries. The large
+        # snapshot remains org-wide (aggregate) regardless.
+        self.account_id = account_id
 
     # ── Extended-services summary (top-N by cost) ─────────────────────────────
     def _build_extended_blocks(self) -> dict:
@@ -394,7 +397,7 @@ class IIAAAgent:
             return out
 
         # Savings rollups
-        agent_c = _ccoa_mod.CCOAAgent(self.client_id)
+        agent_c = _ccoa_mod.CCOAAgent(self.client_id, self.account_id)
         savings_by_category = agent_c.savings_by_category()
 
         idle_lbs = sum(1 for l in lbs if (l.raw_metadata_json or {}).get("idle"))
@@ -523,7 +526,7 @@ class IIAAAgent:
         # ── Security findings ────────────────────────────────────────────────
         sec_checks = SecurityCheck.query.filter_by(client_id=self.client_id).all()
         from .sca import SCAAgent
-        irs = SCAAgent(self.client_id).compute_irs()
+        irs = SCAAgent(self.client_id, self.account_id).compute_irs()
 
         seen_checks: dict = {}
         for c in sec_checks:
@@ -864,13 +867,13 @@ class IIAAAgent:
             if any(kw in q for kw in ("cost", "spend", "forecast", "budget", "saving")):
                 try:
                     from .ccoa import CCOAAgent
-                    data["forecast"] = CCOAAgent(self.client_id).build_forecast(months_ahead=6)
+                    data["forecast"] = CCOAAgent(self.client_id, self.account_id).build_forecast(months_ahead=6)
                 except Exception:
                     pass
             if any(kw in q for kw in ("security", "compliance", "irs", "cis")):
                 try:
                     from .sca import SCAAgent
-                    data["irs"] = SCAAgent(self.client_id).compute_irs()
+                    data["irs"] = SCAAgent(self.client_id, self.account_id).compute_irs()
                 except Exception:
                     pass
 

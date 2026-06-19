@@ -32,7 +32,7 @@ def submit_query():
     db.session.commit()
 
     try:
-        agent = IIAAAgent(CLIENT_ID)
+        agent = IIAAAgent(CLIENT_ID, account_id=request.args.get("account_id") or None)
         response_text, response_data = agent.answer(query_text, persona)
         q.status = "complete"
         q.ai_response_text = response_text

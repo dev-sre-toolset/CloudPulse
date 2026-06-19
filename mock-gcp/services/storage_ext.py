@@ -2,18 +2,18 @@
 orphan disks, and snapshot retention.
 """
 import random
-from flask import Blueprint, jsonify
+from flask import Blueprint, jsonify, request
 
-from .common import GAME_TITLES, REGIONS, game_slug, utc_iso_now
+from .common import GAME_TITLES, REGIONS, game_slug, utc_iso_now, collection_for
 
 bp = Blueprint("storage_ext", __name__)
 
 CLASS_RATES = {"STANDARD": 0.02, "NEARLINE": 0.01, "COLDLINE": 0.004, "ARCHIVE": 0.0012}
 
 
-def build_buckets_ext():
+def build_buckets_ext(seed: int = 8001):
     """~30 buckets with lifecycle flags & last-access tracking."""
-    rng = random.Random(8001)
+    rng = random.Random(seed)
     buckets = []
     purposes = [
         ("assets",     ["STANDARD"],                      0,   5),
@@ -64,9 +64,9 @@ def build_buckets_ext():
     return buckets
 
 
-def build_persistent_disks():
+def build_persistent_disks(seed: int = 8101):
     """Snapshot of persistent disks — including orphans (detached)."""
-    rng = random.Random(8101)
+    rng = random.Random(seed)
     disks = []
     # Attached disks on compute instances already exist in server.py — emit orphans here
     orphans = [
@@ -98,9 +98,9 @@ def build_persistent_disks():
     return disks
 
 
-def build_snapshots():
+def build_snapshots(seed: int = 8201):
     """Persistent disk snapshots with retention counts."""
-    rng = random.Random(8201)
+    rng = random.Random(seed)
     snaps = []
     for game in GAME_TITLES:
         # Automated daily snapshots — some with huge backlog
@@ -127,14 +127,18 @@ _SNAPS = build_snapshots()
 
 @bp.get("/storage/v2/b")
 def list_buckets_ext():
-    return jsonify({"items": _BUCKETS, "total": len(_BUCKETS)})
+    # No project in the GCS bucket path — the backend passes ?project=<id>.
+    items = collection_for(request.args.get("project"), "buckets", 8001, build_buckets_ext)
+    return jsonify({"items": items, "total": len(items)})
 
 
 @bp.get("/compute/v1/projects/<project>/aggregatedList/orphanDisks")
 def list_orphan_disks(project):
-    return jsonify({"items": _DISKS, "total": len(_DISKS)})
+    items = collection_for(project, "orphan_disks", 8101, build_persistent_disks)
+    return jsonify({"items": items, "total": len(items)})
 
 
 @bp.get("/compute/v1/projects/<project>/snapshotPolicies")
 def list_snapshot_policies(project):
-    return jsonify({"items": _SNAPS, "total": len(_SNAPS)})
+    items = collection_for(project, "snapshots", 8201, build_snapshots)
+    return jsonify({"items": items, "total": len(items)})

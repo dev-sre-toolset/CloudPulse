@@ -46,7 +46,8 @@ export default function TopBar() {
   const qc = useQueryClient()
   const { pathname } = useLocation()
   const navigate     = useNavigate()
-  const { user, roles, activeRole, switchRole, appName } = useStore()
+  const { user, roles, activeRole, switchRole, appName,
+          accounts, activeAccountId, setActiveAccount } = useStore()
 
   const [open, setOpen] = useState(false)
   const ref = useRef(null)
@@ -75,6 +76,12 @@ export default function TopBar() {
     if (map[role]) navigate(map[role])
   }
 
+  const handleAccountChange = (e) => {
+    setActiveAccount(e.target.value)
+    // Re-fetch every account-scoped view with the new selection.
+    qc.invalidateQueries()
+  }
+
   return (
     <header className="flex items-center justify-between px-6 py-3 bg-surface-card border-b border-surface-border shrink-0">
       <div>
@@ -84,6 +91,22 @@ export default function TopBar() {
 
       <div className="flex items-center gap-3">
         <span className="text-xs text-gray-600 hidden sm:block">{appName}</span>
+
+        {accounts && accounts.length > 0 && (
+          <select
+            value={activeAccountId || 'all'}
+            onChange={handleAccountChange}
+            title="Cloud account"
+            className="text-xs px-2.5 py-1.5 rounded-lg border border-surface-border bg-surface text-gray-300 focus:outline-none focus:border-brand max-w-[200px]"
+          >
+            <option value="all">All accounts (aggregated)</option>
+            {accounts.map((a) => (
+              <option key={a.account_id} value={a.account_id}>
+                {a.display_name || a.gcp_project_id}
+              </option>
+            ))}
+          </select>
+        )}
 
         {(switchableRoles.length > 0 || isAdmin) && (
           <div className="relative" ref={ref}>

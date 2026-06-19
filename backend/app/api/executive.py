@@ -6,6 +6,7 @@ from ..extensions import db
 from ..models import BillingData, Recommendation, Resource, OptimizationEvent
 from ..agents.ccoa import CCOAAgent
 from ..config import Config
+from ._scope import acc, account_id
 
 executive_bp = Blueprint("executive", __name__)
 CLIENT_ID = Config.DEFAULT_CLIENT_ID
@@ -13,22 +14,26 @@ CLIENT_ID = Config.DEFAULT_CLIENT_ID
 
 @executive_bp.get("/executive")
 def executive_dashboard():
-    agent = CCOAAgent(CLIENT_ID)
+    aid = account_id()
+    agent = CCOAAgent(CLIENT_ID, aid)
 
     # ── Forecast ──────────────────────────────────────────────────────────────
     forecast_data = agent.build_forecast(months_ahead=12)
 
     # ── Cost Allocation Treemap ───────────────────────────────────────────────
     rows = (
-        db.session.query(
-            BillingData.game_title,
-            BillingData.cost_type,
-            BillingData.region,
-            func.sum(BillingData.total_cost).label("total"),
-        )
-        .filter(
-            BillingData.client_id == CLIENT_ID,
-            BillingData.date_day >= text("CURRENT_DATE - INTERVAL '30 days'"),
+        acc(
+            db.session.query(
+                BillingData.game_title,
+                BillingData.cost_type,
+                BillingData.region,
+                func.sum(BillingData.total_cost).label("total"),
+            )
+            .filter(
+                BillingData.client_id == CLIENT_ID,
+                BillingData.date_day >= text("CURRENT_DATE - INTERVAL '30 days'"),
+            ),
+            BillingData, aid,
         )
         .group_by(BillingData.game_title, BillingData.cost_type, BillingData.region)
         .all()
@@ -65,13 +70,16 @@ def executive_dashboard():
     #   - total disk GB by category (compute + databases + storage buckets)
 
     region_rows = (
-        db.session.query(
-            BillingData.region,
-            func.sum(BillingData.total_cost).label("total"),
-        )
-        .filter(
-            BillingData.client_id == CLIENT_ID,
-            BillingData.date_day >= text("CURRENT_DATE - INTERVAL '30 days'"),
+        acc(
+            db.session.query(
+                BillingData.region,
+                func.sum(BillingData.total_cost).label("total"),
+            )
+            .filter(
+                BillingData.client_id == CLIENT_ID,
+                BillingData.date_day >= text("CURRENT_DATE - INTERVAL '30 days'"),
+            ),
+            BillingData, aid,
         )
         .group_by(BillingData.region)
         .all()
@@ -83,7 +91,7 @@ def executive_dashboard():
     egress_by_region: dict = {}
     ingress_by_region: dict = {}
 
-    for r in Resource.query.filter_by(client_id=CLIENT_ID).all():
+    for r in acc(Resource.query.filter_by(client_id=CLIENT_ID), Resource, aid).all():
         meta = r.raw_metadata_json or {}
         rgn = r.region or "unknown"
         # Disk bucket categorisation
@@ -141,10 +149,13 @@ def executive_dashboard():
 
     # ── Budget vs Actual ──────────────────────────────────────────────────────
     mtd_row = (
-        db.session.query(func.sum(BillingData.total_cost))
-        .filter(
-            BillingData.client_id == CLIENT_ID,
-            BillingData.date_day >= text("DATE_TRUNC('month', CURRENT_DATE)"),
+        acc(
+            db.session.query(func.sum(BillingData.total_cost))
+            .filter(
+                BillingData.client_id == CLIENT_ID,
+                BillingData.date_day >= text("DATE_TRUNC('month', CURRENT_DATE)"),
+            ),
+            BillingData, aid,
         )
         .scalar()
     )
@@ -155,8 +166,11 @@ def executive_dashboard():
 
     # ── Top Savings ───────────────────────────────────────────────────────────
     top_recs = (
-        Recommendation.query
-        .filter_by(client_id=CLIENT_ID, agent_source="CCOA", status="new")
+        acc(
+            Recommendation.query
+            .filter_by(client_id=CLIENT_ID, agent_source="CCOA", status="new"),
+            Recommendation, aid,
+        )
         .order_by(Recommendation.potential_savings.desc())
         .limit(3)
         .all()
@@ -173,14 +187,17 @@ def executive_dashboard():
 
     # ── Egress Breakdown ─────────────────────────────────────────────────────
     egress_rows = (
-        db.session.query(
-            BillingData.region,
-            func.sum(BillingData.total_cost).label("total"),
-        )
-        .filter(
-            BillingData.client_id == CLIENT_ID,
-            BillingData.cost_type == "network",
-            BillingData.date_day >= text("CURRENT_DATE - INTERVAL '30 days'"),
+        acc(
+            db.session.query(
+                BillingData.region,
+                func.sum(BillingData.total_cost).label("total"),
+            )
+            .filter(
+                BillingData.client_id == CLIENT_ID,
+                BillingData.cost_type == "network",
+                BillingData.date_day >= text("CURRENT_DATE - INTERVAL '30 days'"),
+            ),
+            BillingData, aid,
         )
         .group_by(BillingData.region)
         .all()
@@ -191,8 +208,9 @@ def executive_dashboard():
     ]
 
     total_savings = sum(float(r.potential_savings or 0)
-                        for r in Recommendation.query.filter_by(
-                            client_id=CLIENT_ID, agent_source="CCOA", status="new").all())
+                        for r in acc(Recommendation.query.filter_by(
+                            client_id=CLIENT_ID, agent_source="CCOA", status="new"),
+                            Recommendation, aid).all())
 
     return jsonify({
         "forecast_data": forecast_data,
@@ -214,13 +232,17 @@ def executive_dashboard():
 def executive_savings():
     """Executive: CUD savings plan, strategic opportunities, what-if scenarios, modernisation, unused infra."""
     from sqlalchemy import func, text
+    aid = account_id()
 
     monthly_rows = (
-        db.session.query(
-            func.date_trunc("month", BillingData.date_day).label("month"),
-            func.sum(BillingData.total_cost).label("total"),
+        acc(
+            db.session.query(
+                func.date_trunc("month", BillingData.date_day).label("month"),
+                func.sum(BillingData.total_cost).label("total"),
+            )
+            .filter(BillingData.client_id == CLIENT_ID),
+            BillingData, aid,
         )
-        .filter(BillingData.client_id == CLIENT_ID)
         .group_by(text("month"))
         .order_by(text("month"))
         .all()
@@ -238,9 +260,12 @@ def executive_savings():
     }
 
     game_rows = (
-        db.session.query(BillingData.game_title, func.sum(BillingData.total_cost).label("total"))
-        .filter(BillingData.client_id == CLIENT_ID,
-                BillingData.date_day >= text("CURRENT_DATE - INTERVAL '30 days'"))
+        acc(
+            db.session.query(BillingData.game_title, func.sum(BillingData.total_cost).label("total"))
+            .filter(BillingData.client_id == CLIENT_ID,
+                    BillingData.date_day >= text("CURRENT_DATE - INTERVAL '30 days'")),
+            BillingData, aid,
+        )
         .group_by(BillingData.game_title)
         .order_by(func.sum(BillingData.total_cost).desc())
         .all()
@@ -289,7 +314,7 @@ def executive_savings():
         "n1-standard-16": ("e2-standard-16", 0.25),
         "n1-highmem-8": ("e2-highmem-8", 0.24),
     }
-    resources = Resource.query.filter_by(client_id=CLIENT_ID).all()
+    resources = acc(Resource.query.filter_by(client_id=CLIENT_ID), Resource, aid).all()
     modernisation_candidates = []
     for r in resources:
         meta = r.raw_metadata_json or {}
@@ -306,19 +331,23 @@ def executive_savings():
     total_mod_savings = sum(m["annual_savings"] for m in modernisation_candidates)
 
     idle_recs = (
-        Recommendation.query
-        .filter(Recommendation.client_id == CLIENT_ID,
-                Recommendation.agent_source == "CCOA",
-                Recommendation.status == "new",
-                Recommendation.title.like("%Idle%"))
+        acc(
+            Recommendation.query
+            .filter(Recommendation.client_id == CLIENT_ID,
+                    Recommendation.agent_source == "CCOA",
+                    Recommendation.status == "new",
+                    Recommendation.title.like("%Idle%")),
+            Recommendation, aid,
+        )
         .all()
     )
     unused_savings = sum(float(r.potential_savings or 0) for r in idle_recs)
 
-    all_recs = Recommendation.query.filter_by(client_id=CLIENT_ID, status="new").all()
+    all_recs = acc(Recommendation.query.filter_by(client_id=CLIENT_ID, status="new"),
+                   Recommendation, aid).all()
     total_savings = sum(float(r.potential_savings or 0) for r in all_recs)
 
-    agent = CCOAAgent(CLIENT_ID)
+    agent = CCOAAgent(CLIENT_ID, aid)
     savings_by_category = agent.savings_by_category()
     savings_by_subcategory = agent.savings_by_subcategory()
 
@@ -364,15 +393,19 @@ def executive_savings():
 @executive_bp.get("/executive/cost-trend")
 def executive_cost_trend():
     months_back = int(request.args.get("months", 14))
+    aid = account_id()
 
     rows = (
-        db.session.query(
-            func.date_trunc("month", BillingData.date_day).label("month"),
-            func.sum(BillingData.total_cost).label("total"),
-        )
-        .filter(
-            BillingData.client_id == CLIENT_ID,
-            BillingData.date_day >= text(f"CURRENT_DATE - INTERVAL '{months_back * 31} days'"),
+        acc(
+            db.session.query(
+                func.date_trunc("month", BillingData.date_day).label("month"),
+                func.sum(BillingData.total_cost).label("total"),
+            )
+            .filter(
+                BillingData.client_id == CLIENT_ID,
+                BillingData.date_day >= text(f"CURRENT_DATE - INTERVAL '{months_back * 31} days'"),
+            ),
+            BillingData, aid,
         )
         .group_by(text("month"))
         .order_by(text("month"))
@@ -381,13 +414,16 @@ def executive_cost_trend():
 
     # Group optimisation events by month for new-infra and realised-savings cols.
     ev_rows = (
-        db.session.query(
-            func.date_trunc("month", OptimizationEvent.occurred_at).label("month"),
-            func.sum(OptimizationEvent.monthly_cost).label("new_infra"),
-            func.sum(OptimizationEvent.monthly_saving).label("savings"),
-            func.count(OptimizationEvent.event_id).label("event_count"),
+        acc(
+            db.session.query(
+                func.date_trunc("month", OptimizationEvent.occurred_at).label("month"),
+                func.sum(OptimizationEvent.monthly_cost).label("new_infra"),
+                func.sum(OptimizationEvent.monthly_saving).label("savings"),
+                func.count(OptimizationEvent.event_id).label("event_count"),
+            )
+            .filter(OptimizationEvent.client_id == CLIENT_ID),
+            OptimizationEvent, aid,
         )
-        .filter(OptimizationEvent.client_id == CLIENT_ID)
         .group_by(text("month"))
         .all()
     )
@@ -421,10 +457,13 @@ def executive_cost_trend():
 
     # New-infra detail breakdown (last 90d) — what was provisioned and where.
     new_infra_rows = (
-        OptimizationEvent.query
-        .filter(OptimizationEvent.client_id == CLIENT_ID,
-                OptimizationEvent.kind == "instance_provisioned",
-                OptimizationEvent.occurred_at >= text("CURRENT_DATE - INTERVAL '90 days'"))
+        acc(
+            OptimizationEvent.query
+            .filter(OptimizationEvent.client_id == CLIENT_ID,
+                    OptimizationEvent.kind == "instance_provisioned",
+                    OptimizationEvent.occurred_at >= text("CURRENT_DATE - INTERVAL '90 days'")),
+            OptimizationEvent, aid,
+        )
         .order_by(OptimizationEvent.occurred_at.desc())
         .limit(50)
         .all()
@@ -442,10 +481,13 @@ def executive_cost_trend():
     ]
 
     realised_rows = (
-        OptimizationEvent.query
-        .filter(OptimizationEvent.client_id == CLIENT_ID,
-                OptimizationEvent.monthly_saving > 0,
-                OptimizationEvent.occurred_at >= text("CURRENT_DATE - INTERVAL '90 days'"))
+        acc(
+            OptimizationEvent.query
+            .filter(OptimizationEvent.client_id == CLIENT_ID,
+                    OptimizationEvent.monthly_saving > 0,
+                    OptimizationEvent.occurred_at >= text("CURRENT_DATE - INTERVAL '90 days'")),
+            OptimizationEvent, aid,
+        )
         .order_by(OptimizationEvent.occurred_at.desc())
         .limit(50)
         .all()
@@ -484,8 +526,9 @@ def executive_security():
     from ..models import SecurityCheck
     from ..agents.sca import SCAAgent
 
-    checks = SecurityCheck.query.filter_by(client_id=CLIENT_ID).all()
-    irs = SCAAgent(CLIENT_ID).compute_irs()
+    aid = account_id()
+    checks = acc(SecurityCheck.query.filter_by(client_id=CLIENT_ID), SecurityCheck, aid).all()
+    irs = SCAAgent(CLIENT_ID, aid).compute_irs()
 
     total = len(checks)
     passed = sum(1 for c in checks if c.status == "PASS")
@@ -561,13 +604,16 @@ def service_breakdown():
     period     = int(request.args.get("period_days", 30))
 
     q = (
-        db.session.query(
-            BillingData.resource_id,
-            func.sum(BillingData.total_cost).label("total"),
-        )
-        .filter(
-            BillingData.client_id == CLIENT_ID,
-            BillingData.date_day >= text(f"CURRENT_DATE - INTERVAL '{period} days'"),
+        acc(
+            db.session.query(
+                BillingData.resource_id,
+                func.sum(BillingData.total_cost).label("total"),
+            )
+            .filter(
+                BillingData.client_id == CLIENT_ID,
+                BillingData.date_day >= text(f"CURRENT_DATE - INTERVAL '{period} days'"),
+            ),
+            BillingData,
         )
     )
     if game_title:

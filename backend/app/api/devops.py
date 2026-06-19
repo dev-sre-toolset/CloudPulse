@@ -4,6 +4,7 @@ from flask import Blueprint, jsonify, request
 from ..extensions import db
 from ..models import Recommendation, Resource, SecurityCheck
 from ..config import Config
+from ._scope import acc, account_id
 
 devops_bp = Blueprint("devops", __name__)
 CLIENT_ID = Config.DEFAULT_CLIENT_ID
@@ -69,9 +70,10 @@ _DOWNSIZE_MAP = {
 def devops_dashboard():
     region_filter = request.args.get("region")
     type_filter   = request.args.get("resource_type")
+    aid = account_id()
 
     # ── Resource Right-Sizing Scatter Plot ────────────────────────────────────
-    q = Resource.query.filter_by(client_id=CLIENT_ID, resource_type="compute.instance", status="RUNNING")
+    q = acc(Resource.query.filter_by(client_id=CLIENT_ID, resource_type="compute.instance", status="RUNNING"), Resource, aid)
     if region_filter:
         q = q.filter(Resource.region == region_filter)
 
@@ -102,7 +104,7 @@ def devops_dashboard():
 
     # ── Storage Cost Reduction ────────────────────────────────────────────────
     storage_data = []
-    for r in Resource.query.filter_by(client_id=CLIENT_ID, resource_type="compute.instance").limit(50).all():
+    for r in acc(Resource.query.filter_by(client_id=CLIENT_ID, resource_type="compute.instance"), Resource, aid).limit(50).all():
         meta = r.raw_metadata_json or {}
         disk_gb = int(meta.get("diskSizeGb", 0))
         disk_type = meta.get("diskType", "pd-balanced")
@@ -125,9 +127,16 @@ def devops_dashboard():
     # ── Spot Savings Ratio ────────────────────────────────────────────────────
     import requests as req_lib
     spot_data = []
+    # Use the selected account's project (falls back to the default project).
+    spot_project = Config.GCP_PROJECT_ID
+    if aid:
+        from ..models import CloudAccount
+        _acct = db.session.get(CloudAccount, aid)
+        if _acct and _acct.gcp_project_id:
+            spot_project = _acct.gcp_project_id
     try:
         resp = req_lib.get(
-            f"{Config.MOCK_GCP_BASE_URL}/compute/v1/projects/{Config.GCP_PROJECT_ID}/spotSavings",
+            f"{Config.MOCK_GCP_BASE_URL}/compute/v1/projects/{spot_project}/spotSavings",
             timeout=5,
         )
         spot_data = resp.json().get("spotSavings", [])[-12:]
@@ -136,9 +145,12 @@ def devops_dashboard():
 
     # ── Actionable Recommendations (DevOps) ──────────────────────────────────
     devops_recs = (
-        Recommendation.query
-        .filter_by(client_id=CLIENT_ID, status="new")
-        .filter(Recommendation.persona.in_(["devops", "all"]))
+        acc(
+            Recommendation.query
+            .filter_by(client_id=CLIENT_ID, status="new")
+            .filter(Recommendation.persona.in_(["devops", "all"])),
+            Recommendation, aid,
+        )
         .order_by(Recommendation.severity.desc(), Recommendation.potential_savings.desc())
         .limit(30)
         .all()
@@ -159,9 +171,12 @@ def devops_dashboard():
 
     # ── Security Config Fixes ─────────────────────────────────────────────────
     sec_recs = (
-        Recommendation.query
-        .filter_by(client_id=CLIENT_ID, agent_source="SCA", status="new")
-        .filter(Recommendation.persona.in_(["devops", "all"]))
+        acc(
+            Recommendation.query
+            .filter_by(client_id=CLIENT_ID, agent_source="SCA", status="new")
+            .filter(Recommendation.persona.in_(["devops", "all"])),
+            Recommendation, aid,
+        )
         .limit(10)
         .all()
     )
@@ -178,7 +193,7 @@ def devops_dashboard():
     # ── Region list for filters ───────────────────────────────────────────────
     regions = [
         row[0] for row in
-        Resource.query.with_entities(Resource.region).filter_by(client_id=CLIENT_ID)
+        acc(Resource.query.with_entities(Resource.region).filter_by(client_id=CLIENT_ID), Resource, aid)
         .distinct().all()
         if row[0]
     ]
@@ -202,7 +217,7 @@ def devops_dashboard():
 @devops_bp.get("/devops/security")
 def devops_security():
     """DevOps: full security drill-down grouped by category with exact CLI remediation steps."""
-    checks = SecurityCheck.query.filter_by(client_id=CLIENT_ID).filter(
+    checks = acc(SecurityCheck.query.filter_by(client_id=CLIENT_ID), SecurityCheck).filter(
         SecurityCheck.status.in_(["FAIL", "WARN"])
     ).all()
 
@@ -270,7 +285,7 @@ def devops_optimise():
     region_filter = request.args.get("region")
     action_filter = request.args.get("action")  # shutdown | rightsize | spot | storage
 
-    resources = Resource.query.filter_by(client_id=CLIENT_ID, resource_type="compute.instance").all()
+    resources = acc(Resource.query.filter_by(client_id=CLIENT_ID, resource_type="compute.instance"), Resource).all()
 
     by_game: dict = {}
     summary = {"shutdown_candidates": 0, "rightsize_candidates": 0, "spot_candidates": 0, "storage_candidates": 0}
@@ -454,10 +469,11 @@ def devops_services():
     Returns per-service tables (top-N by cost) plus per-category savings rollup.
     """
     from ..agents.ccoa import CCOAAgent
-    agent = CCOAAgent(CLIENT_ID)
+    aid = account_id()
+    agent = CCOAAgent(CLIENT_ID, aid)
 
     def fetch(rtype):
-        return Resource.query.filter_by(client_id=CLIENT_ID, resource_type=rtype).all()
+        return acc(Resource.query.filter_by(client_id=CLIENT_ID, resource_type=rtype), Resource, aid).all()
 
     # Databases
     sql = _top_by_cost(fetch("sql.instance"), "monthlyCost")

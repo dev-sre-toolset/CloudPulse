@@ -28,10 +28,42 @@ VALUES (
     'active'
 ) ON CONFLICT DO NOTHING;
 
+-- ─── Cloud Accounts ────────────────────────────────────────────────────────────
+-- One GCP project per row, each with its own service-account JSON. Belongs to a
+-- client (the organization). Ingested data rows carry account_id so dashboards
+-- can filter to one account or aggregate across all of them.
+CREATE TABLE IF NOT EXISTS cloud_accounts (
+    account_id            UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    client_id             UUID NOT NULL REFERENCES clients(client_id) ON DELETE CASCADE,
+    display_name          VARCHAR(255) NOT NULL,
+    gcp_project_id        VARCHAR(255) NOT NULL,
+    billing_account_id    VARCHAR(255),
+    service_account_json  JSONB DEFAULT '{}',
+    status                VARCHAR(50) NOT NULL DEFAULT 'active'
+                          CHECK (status IN ('active','ingesting','error','disabled')),
+    created_at            TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    updated_at            TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    UNIQUE (client_id, gcp_project_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_accounts_client ON cloud_accounts(client_id);
+
+-- Three demo accounts so the multi-account selector is populated out of the box.
+INSERT INTO cloud_accounts (account_id, client_id, display_name, gcp_project_id, billing_account_id, status)
+VALUES
+    ('00000000-0000-0000-0000-0000000000a1', '00000000-0000-0000-0000-000000000001',
+     'ScaleTech Prod',    'scaletech-prod',    '01A2B3-SCALETECH', 'active'),
+    ('00000000-0000-0000-0000-0000000000a2', '00000000-0000-0000-0000-000000000001',
+     'ScaleTech Staging', 'scaletech-staging', '01A2B3-SCALESTG',  'active'),
+    ('00000000-0000-0000-0000-0000000000a3', '00000000-0000-0000-0000-000000000001',
+     'NovaForge Prod',    'novaforge-prod',    '01A2B3-NOVAFORGE', 'active')
+ON CONFLICT DO NOTHING;
+
 -- ─── Resources ───────────────────────────────────────────────────────────────
 CREATE TABLE IF NOT EXISTS resources (
     resource_id         UUID PRIMARY KEY DEFAULT gen_random_uuid(),
     client_id           UUID NOT NULL REFERENCES clients(client_id) ON DELETE CASCADE,
+    account_id          UUID REFERENCES cloud_accounts(account_id) ON DELETE CASCADE,
     resource_type       VARCHAR(100) NOT NULL,  -- compute.instance, gke.cluster, sql.instance, etc.
     resource_name       VARCHAR(255) NOT NULL,
     region              VARCHAR(100),
@@ -50,6 +82,7 @@ CREATE INDEX IF NOT EXISTS idx_resources_region   ON resources(region);
 CREATE TABLE IF NOT EXISTS billing_data (
     billing_id      UUID PRIMARY KEY DEFAULT gen_random_uuid(),
     client_id       UUID NOT NULL REFERENCES clients(client_id) ON DELETE CASCADE,
+    account_id      UUID REFERENCES cloud_accounts(account_id) ON DELETE CASCADE,
     date_day        DATE NOT NULL,
     total_cost      NUMERIC(12,4) NOT NULL DEFAULT 0,
     cost_type       VARCHAR(100) NOT NULL,  -- compute, network, storage, gpu, database
@@ -67,6 +100,7 @@ CREATE INDEX IF NOT EXISTS idx_billing_cost_type   ON billing_data(cost_type);
 CREATE TABLE IF NOT EXISTS recommendations (
     rec_id              UUID PRIMARY KEY DEFAULT gen_random_uuid(),
     client_id           UUID NOT NULL REFERENCES clients(client_id) ON DELETE CASCADE,
+    account_id          UUID REFERENCES cloud_accounts(account_id) ON DELETE CASCADE,
     resource_id         UUID REFERENCES resources(resource_id) ON DELETE SET NULL,
     agent_source        VARCHAR(50) NOT NULL CHECK (agent_source IN ('CCOA','SCA','IIAA','LMAA')),
     persona             VARCHAR(50) NOT NULL CHECK (persona IN ('executive','techlead','devops','all')),
@@ -98,6 +132,7 @@ CREATE INDEX IF NOT EXISTS idx_rec_category  ON recommendations(client_id, categ
 CREATE TABLE IF NOT EXISTS security_checks (
     check_id            UUID PRIMARY KEY DEFAULT gen_random_uuid(),
     client_id           UUID NOT NULL REFERENCES clients(client_id) ON DELETE CASCADE,
+    account_id          UUID REFERENCES cloud_accounts(account_id) ON DELETE CASCADE,
     resource_id         UUID REFERENCES resources(resource_id) ON DELETE CASCADE,
     check_standard      VARCHAR(100) NOT NULL DEFAULT 'CIS',
     check_id_external   VARCHAR(100),  -- e.g. CIS-GCP-1.1
@@ -136,6 +171,7 @@ CREATE INDEX IF NOT EXISTS idx_query_status ON queries(status);
 CREATE TABLE IF NOT EXISTS ingestion_log (
     log_id          UUID PRIMARY KEY DEFAULT gen_random_uuid(),
     client_id       UUID NOT NULL REFERENCES clients(client_id) ON DELETE CASCADE,
+    account_id      UUID REFERENCES cloud_accounts(account_id) ON DELETE CASCADE,
     task_type       VARCHAR(100) NOT NULL,
     status          VARCHAR(20)  NOT NULL DEFAULT 'running',
     records_fetched INTEGER DEFAULT 0,
@@ -243,5 +279,16 @@ BEGIN
             ADD COLUMN subcategory VARCHAR(100);
         CREATE INDEX IF NOT EXISTS idx_rec_category
             ON recommendations(client_id, category);
+    END IF;
+
+    -- Multi-account: add account_id to every data-bearing table on existing volumes.
+    ALTER TABLE resources           ADD COLUMN IF NOT EXISTS account_id UUID REFERENCES cloud_accounts(account_id) ON DELETE CASCADE;
+    ALTER TABLE billing_data        ADD COLUMN IF NOT EXISTS account_id UUID REFERENCES cloud_accounts(account_id) ON DELETE CASCADE;
+    ALTER TABLE recommendations     ADD COLUMN IF NOT EXISTS account_id UUID REFERENCES cloud_accounts(account_id) ON DELETE CASCADE;
+    ALTER TABLE security_checks     ADD COLUMN IF NOT EXISTS account_id UUID REFERENCES cloud_accounts(account_id) ON DELETE CASCADE;
+    ALTER TABLE ingestion_log       ADD COLUMN IF NOT EXISTS account_id UUID REFERENCES cloud_accounts(account_id) ON DELETE CASCADE;
+    -- optimization_events is created by SQLAlchemy create_all(); guard for its absence.
+    IF EXISTS (SELECT 1 FROM information_schema.tables WHERE table_name = 'optimization_events') THEN
+        ALTER TABLE optimization_events ADD COLUMN IF NOT EXISTS account_id UUID REFERENCES cloud_accounts(account_id) ON DELETE CASCADE;
     END IF;
 END$$;

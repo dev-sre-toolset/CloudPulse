@@ -49,8 +49,14 @@ def add_rec(agent, *, resource, category, subcategory, severity, persona,
             title, description, steps, annual_savings):
     """Build and stage a Recommendation row with a realistic savings cap."""
     capped = _cap(annual_savings, resource)
+    # Stamp the rec with the account that owns the underlying resource so the
+    # dashboards can filter recommendations per account. Org-wide recs that
+    # have no resource anchor (e.g. commitments) fall back to the agent's
+    # account_id (None for an org-wide run) and so only show in the aggregate view.
+    account_id = resource.account_id if resource is not None else getattr(agent, "account_id", None)
     rec = Recommendation(
         client_id=agent.client_id,
+        account_id=account_id,
         resource_id=resource.resource_id if resource else None,
         agent_source="CCOA",
         persona=persona,

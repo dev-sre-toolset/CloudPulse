@@ -5,6 +5,7 @@ from flask import Blueprint, jsonify, request
 from ..extensions import db
 from ..models import Recommendation
 from ..config import Config
+from ._scope import acc
 
 rec_bp = Blueprint("recommendations", __name__)
 CLIENT_ID = Config.DEFAULT_CLIENT_ID
@@ -19,7 +20,7 @@ def list_recommendations():
     category     = request.args.get("category")
     subcategory  = request.args.get("subcategory")
 
-    q = Recommendation.query.filter_by(client_id=CLIENT_ID)
+    q = acc(Recommendation.query.filter_by(client_id=CLIENT_ID), Recommendation)
     if persona:     q = q.filter(Recommendation.persona.in_([persona, "all"]))
     if severity:    q = q.filter_by(severity=severity)
     if status:      q = q.filter_by(status=status)

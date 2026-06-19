@@ -5,6 +5,7 @@ from ..extensions import db
 from ..models import Recommendation, SecurityCheck, Resource, BillingData
 from ..agents.sca import SCAAgent
 from ..config import Config
+from ._scope import acc, account_id
 
 techlead_bp = Blueprint("techlead", __name__)
 CLIENT_ID = Config.DEFAULT_CLIENT_ID
@@ -32,7 +33,8 @@ EFFORT_MAP = {
 
 @techlead_bp.get("/techlead")
 def techlead_dashboard():
-    sca = SCAAgent(CLIENT_ID)
+    aid = account_id()
+    sca = SCAAgent(CLIENT_ID, aid)
 
     # ── IRS Score ────────────────────────────────────────────────────────────
     irs = sca.compute_irs()
@@ -42,9 +44,12 @@ def techlead_dashboard():
 
     # ── Security Alerts ───────────────────────────────────────────────────────
     critical_recs = (
-        Recommendation.query
-        .filter_by(client_id=CLIENT_ID, agent_source="SCA", status="new")
-        .filter(Recommendation.severity.in_(["critical", "high"]))
+        acc(
+            Recommendation.query
+            .filter_by(client_id=CLIENT_ID, agent_source="SCA", status="new")
+            .filter(Recommendation.severity.in_(["critical", "high"])),
+            Recommendation, aid,
+        )
         .order_by(Recommendation.severity.desc(), Recommendation.created_at.desc())
         .limit(5)
         .all()
@@ -62,9 +67,12 @@ def techlead_dashboard():
 
     # ── Kanban Board (all recommendations, categorised) ───────────────────────
     all_recs = (
-        Recommendation.query
-        .filter_by(client_id=CLIENT_ID)
-        .filter(Recommendation.persona.in_(["techlead", "all"]))
+        acc(
+            Recommendation.query
+            .filter_by(client_id=CLIENT_ID)
+            .filter(Recommendation.persona.in_(["techlead", "all"])),
+            Recommendation, aid,
+        )
         .order_by(Recommendation.severity.desc(), Recommendation.created_at.desc())
         .limit(50)
         .all()
@@ -105,7 +113,7 @@ def techlead_dashboard():
         kanban_by_category[cat_bucket].append(card)
 
     # ── GPU Utilization Heatmap ───────────────────────────────────────────────
-    gpu_resources = Resource.query.filter_by(client_id=CLIENT_ID).all()
+    gpu_resources = acc(Resource.query.filter_by(client_id=CLIENT_ID), Resource, aid).all()
     gpu_heatmap = []
     for r in gpu_resources:
         meta = r.raw_metadata_json or {}
@@ -121,7 +129,7 @@ def techlead_dashboard():
             })
 
     # ── KPI cards ─────────────────────────────────────────────────────────────
-    total_resources = Resource.query.filter_by(client_id=CLIENT_ID).count()
+    total_resources = acc(Resource.query.filter_by(client_id=CLIENT_ID), Resource, aid).count()
     gke_eol = _check_gke_eol()
 
     return jsonify({
@@ -163,7 +171,7 @@ def _check_gke_eol():
 @techlead_bp.get("/techlead/savings")
 def techlead_savings():
     """TechLead: idle resources, spot candidates, deprecated machine types, CUD eligibility."""
-    resources = Resource.query.filter_by(client_id=CLIENT_ID).all()
+    resources = acc(Resource.query.filter_by(client_id=CLIENT_ID), Resource).all()
 
     idle, spot_candidates, deprecated, cud_eligible = [], [], [], []
 
@@ -240,9 +248,10 @@ def techlead_savings():
 @techlead_bp.get("/techlead/security")
 def techlead_security():
     """TechLead: security findings with effort estimates and priority bucketing."""
-    checks = SecurityCheck.query.filter_by(client_id=CLIENT_ID).all()
-    irs = SCAAgent(CLIENT_ID).compute_irs()
-    compliance_trend = SCAAgent(CLIENT_ID).compliance_trend(days=90)
+    aid = account_id()
+    checks = acc(SecurityCheck.query.filter_by(client_id=CLIENT_ID), SecurityCheck, aid).all()
+    irs = SCAAgent(CLIENT_ID, aid).compute_irs()
+    compliance_trend = SCAAgent(CLIENT_ID, aid).compliance_trend(days=90)
 
     # Deduplicate findings by check_id, collect resource counts
     seen: dict = {}
@@ -318,27 +327,27 @@ def techlead_security():
 
 
 def _sql_instances():
-    return Resource.query.filter_by(client_id=CLIENT_ID, resource_type="sql.instance").all()
+    return acc(Resource.query.filter_by(client_id=CLIENT_ID, resource_type="sql.instance"), Resource).all()
 
 
 def _redis_instances():
-    return Resource.query.filter_by(client_id=CLIENT_ID, resource_type="redis.instance").all()
+    return acc(Resource.query.filter_by(client_id=CLIENT_ID, resource_type="redis.instance"), Resource).all()
 
 
 def _gke_clusters():
-    return Resource.query.filter_by(client_id=CLIENT_ID, resource_type="gke.cluster").all()
+    return acc(Resource.query.filter_by(client_id=CLIENT_ID, resource_type="gke.cluster"), Resource).all()
 
 
 def _gke_nodepools():
-    return Resource.query.filter_by(client_id=CLIENT_ID, resource_type="gke.nodepool").all()
+    return acc(Resource.query.filter_by(client_id=CLIENT_ID, resource_type="gke.nodepool"), Resource).all()
 
 
 def _load_balancers():
-    return Resource.query.filter_by(client_id=CLIENT_ID, resource_type="network.loadbalancer").all()
+    return acc(Resource.query.filter_by(client_id=CLIENT_ID, resource_type="network.loadbalancer"), Resource).all()
 
 
 def _buckets():
-    return Resource.query.filter_by(client_id=CLIENT_ID, resource_type="storage.bucket").all()
+    return acc(Resource.query.filter_by(client_id=CLIENT_ID, resource_type="storage.bucket"), Resource).all()
 
 
 def _meta(r):
@@ -649,9 +658,13 @@ def techlead_optimization():
     work-packages that move the needle most.
     """
     # Fetch open CCOA recs — re-group under architectural themes
+    aid = account_id()
     recs = (
-        Recommendation.query
-        .filter_by(client_id=CLIENT_ID, agent_source="CCOA", status="new")
+        acc(
+            Recommendation.query
+            .filter_by(client_id=CLIENT_ID, agent_source="CCOA", status="new"),
+            Recommendation, aid,
+        )
         .all()
     )
 
@@ -755,10 +768,13 @@ def techlead_optimization():
     # Compute annual spend baseline and savings%
     from sqlalchemy import func, text
     annual_spend = float(
-        db.session.query(func.coalesce(func.sum(BillingData.total_cost), 0))
-        .filter(
-            BillingData.client_id == CLIENT_ID,
-            BillingData.date_day >= text("CURRENT_DATE - INTERVAL '365 days'"),
+        acc(
+            db.session.query(func.coalesce(func.sum(BillingData.total_cost), 0))
+            .filter(
+                BillingData.client_id == CLIENT_ID,
+                BillingData.date_day >= text("CURRENT_DATE - INTERVAL '365 days'"),
+            ),
+            BillingData, aid,
         )
         .scalar() or 0
     )
